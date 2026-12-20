@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-rsi-replay
+      name: '@dsh-agent-rsi/replay'
+      config:
+        action: installed

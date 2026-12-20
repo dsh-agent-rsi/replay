@@ -1,0 +1,20 @@
+{
+  "name": "@dsh-agent-rsi/replay",
+  "version": "0.1.0",
+  "description": "Replay DeepSeek Harness turns and events, restore tracked files, and run bounded branches.",
+  "type": "module",
+  "main": "./plugin.mjs",
+  "bin": { "dsh-rsi-replay": "./cli.mjs" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "files": [
+    "plugin.mjs", "runner.mjs", "snapshots.mjs", "selection.mjs",
+    "cordis.patch.yml", "cli.mjs", "replay.ps1", "README.zh-CN.md", "PROTOCOL.md"
+  ],
+  "scripts": {
+    "test": "node --test selection.test.mjs",
+    "test:smoke": "pwsh -NoProfile -File ./smoke.ps1"
+  },
+  "engines": { "node": ">=22" },
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/dsh-agent-rsi/replay.git" }
+}
