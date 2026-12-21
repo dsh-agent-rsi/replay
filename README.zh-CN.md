@@ -108,11 +108,14 @@ dsh-replay run --id "$ID" --turn 1 --max-steps 3 --system "回答控制在 3 行
 # 从同一切点一键跑 baseline vs variant 受控 A/B 对比
 dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "简洁回答。"
 
+# 用 A/A 测试评估模型自身随机波动（也可与变体组合重复执行每组）
+dsh-replay compare --id "$ID" --event "$CUT" --repeats 2
+
 # 或通过 JSON 文件 / --json stdin 跑 2–10 组命名变体
 dsh-replay compare --id "$ID" --event "$CUT" --variants variants.json --max-steps 3
 ```
 
-`compare` 会为每组变体创建独立的工作区与子会话，输出各组相对切点的 `workspaceDiff`，并汇总 `comparison.deltas`（状态/文本一致性、步数/工具/Token/耗时差值、改动文件集合以及组间工作区 `crossDiff`）。
+`compare` 会为每组变体创建独立的工作区与子会话，输出各组相对不可变快照的 `workspaceDiff`，并汇总 `comparison.deltas`（`--repeats > 1` 时附带分组 `comparison.stability`）、各阶段耗时 `timing` 以及 `notRestored` 恢复边界声明。
 
 | 操作 | 结果 |
 | --- | --- |

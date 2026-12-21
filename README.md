@@ -108,11 +108,14 @@ dsh-replay run --id "$ID" --turn 1 --max-steps 3 --system "Keep answers under 3 
 # Run a controlled baseline-vs-variant A/B test from the exact same checkpoint
 dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "Answer concisely."
 
+# Measure model variance with an A/A test (or repeat each arm in an A/B run)
+dsh-replay compare --id "$ID" --event "$CUT" --repeats 2
+
 # Or run 2–10 named arms from a JSON spec (or stdin via --json)
 dsh-replay compare --id "$ID" --event "$CUT" --variants variants.json --max-steps 3
 ```
 
-`compare` runs every arm in its own isolated checkout and child session, attaches each arm's `workspaceDiff` against the checkpoint, and reports structured `comparison.deltas` (status/text equality, step/tool/token/latency deltas, changed file overlap, and cross-worktree unified `crossDiff`).
+`compare` runs every arm in its own isolated checkout and child session, attaches each arm's `workspaceDiff` against the immutable snapshot, and reports structured `comparison.deltas` (plus per-group `comparison.stability` when `--repeats > 1`), timing breakdowns, and `notRestored` fidelity boundaries.
 
 | Action | Result |
 | --- | --- |

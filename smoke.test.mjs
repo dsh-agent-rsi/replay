@@ -199,13 +199,17 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     assert.equal(sysAndModel.model.model, 'fixture-v2')
     assert.equal(sysAndModel.model.reasoningEffort, 'high')
 
-    // 4. Controlled A/B comparison: 2-arm CLI shortcut + multi-arm with real file writes
+    // 4. Controlled A/B comparison: 2-arm CLI shortcut, pure A/A --repeats, and multi-arm with real file writes
     const cmp2 = runCliJson([
       'compare', '--id', recorded.id, '--event', String(step1End.seq),
       '--name', 'upper', '--inject', 'UPPERCASE'
     ], { cwd: sb.root, env })
     assert.equal(cmp2.schemaVersion, 1)
     assert.equal(cmp2.action, 'compare')
+    assert.match(cmp2.engineVersion, /^\d+\.\d+\.\d+/)
+    assert.ok(Date.parse(cmp2.startedAt) <= Date.parse(cmp2.finishedAt))
+    assert.ok(cmp2.timing.totalMs >= 0 && cmp2.timing.forkMs >= 0 && cmp2.timing.runMs >= 0 && cmp2.timing.diffMs >= 0)
+    assert.deepEqual(cmp2.notRestored, ['gitignored_files', 'env_vars', 'external_side_effects'])
     assert.equal(cmp2.arms.length, 2)
     assert.equal(cmp2.arms[0].name, 'baseline')
     assert.equal(cmp2.arms[0].finalText, 'observed first')
@@ -216,6 +220,20 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     assert.equal(cmp2.comparison.deltas[0].sameFinalText, false)
     assert.equal(cmp2.comparison.deltas[0].sameWorkspace, true)
 
+    const cmpAA = runCliJson([
+      'compare', '--id', recorded.id, '--event', String(step1End.seq), '--repeats', '2'
+    ], { cwd: sb.root, env })
+    assert.equal(cmpAA.repeats, 2)
+    assert.deepEqual(cmpAA.arms.map(a => [a.name, a.group, a.repeat]), [
+      ['baseline-1', 'baseline', 1],
+      ['baseline-2', 'baseline', 2]
+    ])
+    assert.deepEqual(cmpAA.comparison.stability, [
+      { group: 'baseline', runs: 2, allSameStatus: true, allSameFinalText: true, allSameWorkspace: true }
+    ])
+
+    const extraPatchFile = join(sb.root, 'noop-variant.yml')
+    writeFileSync(extraPatchFile, '[]\n')
     const cmpMultiOut = join(sb.root, 'compare-multi')
     const cmpMulti = runCliJson(['--json'], {
       cwd: sb.root, env,
@@ -228,7 +246,7 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
         variants: [
           { name: 'baseline' },
           { name: 'writer', inject: 'WRITE_VARIANT_NOTE' },
-          { name: 'tagged', system: 'PREFIX_TAG: tag' }
+          { name: 'tagged', system: 'PREFIX_TAG: tag', patch: extraPatchFile }
         ]
       })
     })
@@ -236,6 +254,7 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     assert.equal(cmpMulti.arms[1].finalText, 'wrote variant note')
     assert.deepEqual(cmpMulti.arms[1].workspaceDiff.addedFiles, ['variant-note.txt'])
     assert.equal(cmpMulti.arms[2].finalText, '[TAG] observed first')
+    assert.match(cmpMulti.arms[2].variant.patchSha256, /^[a-f0-9]{64}$/)
     assert.equal(cmpMulti.comparison.deltas[0].name, 'writer')
     assert.equal(cmpMulti.comparison.deltas[0].sameWorkspace, false)
     assert.deepEqual(cmpMulti.comparison.deltas[0].changedFilesOnlyInVariant, ['variant-note.txt'])
@@ -251,6 +270,9 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     assert.equal(run.steps, 2)
     assert.equal(run.usage.inputTokens, 20)
     assert.equal(run.status, 'completed')
+    assert.match(run.engineVersion, /^\d+\.\d+\.\d+/)
+    assert.ok(run.timing.totalMs >= 0 && run.timing.forkMs >= 0 && run.timing.runMs >= 0)
+    assert.deepEqual(run.notRestored, ['gitignored_files', 'env_vars', 'external_side_effects'])
 
     const limit = runCliJson(['run', '--id', id, '--turn', '1', '--store', store, '--out', join(sb.root, 'limit'), '--max-steps', '1'], { cwd: sb.source, env })
     assert.equal(limit.status, 'step_limit')
@@ -276,7 +298,9 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     const child = runCliJson(['fork', '--id', id, '--at', '3', '--store', store, '--out', out], { cwd: sb.source, env })
     assert.equal(child.inherited, 4)
     assert.equal(child.snapshot.untracked, 1)
+    assert.equal(child.snapshot.ignored, 1)
     assert.equal(child.snapshot.scope, 'worktree-non-ignored')
+    assert.deepEqual(child.notRestored, ['gitignored_files', 'env_vars', 'external_side_effects'])
     assert.equal(readFileSync(join(out, 'example.txt'), 'utf8').trim(), 'first')
     assert.equal(readFileSync(join(out, 'private.tmp'), 'utf8').trim(), 'untracked')
     assert.equal(existsSync(join(out, 'secret.ignored')), false)

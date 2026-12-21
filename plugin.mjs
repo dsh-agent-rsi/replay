@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
-import { capture, defaultOut, defaultStore, hasSnapshot, restore, samePath } from './snapshots.mjs'
+import { capture, defaultOut, defaultStore, hasSnapshot, NOT_RESTORED, restore, samePath } from './snapshots.mjs'
 import { select, plan } from './selection.mjs'
 import { drive } from './runner.mjs'
 
@@ -73,7 +73,7 @@ async function query(ctx, cfg) {
   const check = await ctx.sessionData.open(id, { mode: 'read' })
   if (check.inheritedEventCount !== at + 1 || check.header.cwd !== out) throw new Error('Child session mismatch')
   return { id, parent: cfg.id, ...point, cwd: out, store, inherited: check.inheritedEventCount,
-    snapshot, modelCalls: 0, status: 'forked' }
+    snapshot, notRestored: NOT_RESTORED, modelCalls: 0, status: 'forked' }
 }
 
 export function apply(ctx, cfg) {

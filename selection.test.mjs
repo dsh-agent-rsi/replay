@@ -134,11 +134,34 @@ test('run and compare validate variant injection flags and multi-arm specs', asy
   assert.equal(cmpMulti.options.variants.length, 3)
   assert.equal(cmpMulti.options.variants[2].maxSteps, 2)
 
+  // Pure A/A and repeated A/B specs
+  const aa = validateInput(parseArgs(['compare', '--id', 's-1', '--turn', '1', '--repeats', '3']))
+  assert.equal(aa.options.repeats, 3)
+  assert.deepEqual(aa.options.variants.map(a => [a.name, a.group, a.repeat, a.variant]), [
+    ['baseline-1', 'baseline', 1, null],
+    ['baseline-2', 'baseline', 2, null],
+    ['baseline-3', 'baseline', 3, null]
+  ])
+
+  const abRep = validateInput(parseArgs([
+    'compare', '--id', 's-1', '--turn', '1', '--name', 'concise', '--system', 'Short', '--repeats', '2'
+  ]))
+  assert.deepEqual(abRep.options.variants.map(a => [a.name, a.group, a.repeat]), [
+    ['baseline-1', 'baseline', 1],
+    ['baseline-2', 'baseline', 2],
+    ['concise-1', 'concise', 1],
+    ['concise-2', 'concise', 2]
+  ])
+
   // Conflicts and invalid specs
   assert.throws(() => validateInput({ action: 'run', id: 's-1', turn: 1, prompt: 'a', inject: 'b' }), /not both/)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1 }), /at least one variant/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, repeats: 1 }), /at least one variant/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, repeats: 11 }), /1 and 10/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a' }, { name: 'b' }], repeats: 6 }), /between 2 and 10/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a', out: '/tmp/x' }], repeats: 2 }), /per-arm out/)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, name: 'baseline', inject: 'x' }), /cannot be baseline/)
-  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a' }] }), /2 to 10/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a' }] }), /1 to 10|2 to 10/)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'dup' }, { name: 'dup' }] }), /Duplicate variant/)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: '../bad' }, { name: 'ok' }] }), /Variant name/)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: '..' }, { name: 'ok' }] }), /Variant name/)
@@ -274,13 +297,18 @@ test('workspaceDiff and compareWorkspaces remain accurate after agents git commi
     const store = join(base, 'store')
     mkdirSync(src)
     runGit(src, ['init', '--quiet'])
+    writeFileSync(join(src, '.gitignore'), '*.ignored\ncache/\n')
     writeFileSync(join(src, 'a.txt'), 'initial\n')
-    runGit(src, ['add', '.'])
+    writeFileSync(join(src, 'skip.ignored'), 'x\n')
+    mkdirSync(join(src, 'cache'))
+    writeFileSync(join(src, 'cache', 'big.bin'), 'y\n')
+    runGit(src, ['add', '.gitignore', 'a.txt'])
     runGit(src, ['commit', '-qm', 'init'])
 
     const header = { id: 'sess-commit', createdAt: 1, cwd: src }
     const event = { seq: 1, type: 'step/end', data: { turn: 1, step: 1 } }
     const snap = capture(store, header, event)
+    assert.equal(snap.ignored, 2)
 
     const dirBase = join(base, 'arm-baseline')
     const dirVar = join(base, 'arm-variant')
@@ -317,6 +345,7 @@ test('workspaceDiff and compareWorkspaces remain accurate after agents git commi
     assert.deepEqual(arms[1].workspaceDiff.addedFiles, ['added.txt'])
 
     const cmp = buildComparison(arms)
+    assert.equal(cmp.stability, undefined)
     assert.equal(cmp.deltas[0].name, 'variant')
     assert.equal(cmp.deltas[0].sameWorkspace, false)
     assert.deepEqual(cmp.deltas[0].filesDifferent, ['a.txt', 'added.txt'])
@@ -326,6 +355,18 @@ test('workspaceDiff and compareWorkspaces remain accurate after agents git commi
     assert.equal(cmp.deltas[1].name, 'uncommitted')
     assert.equal(cmp.deltas[1].sameWorkspace, true)
     assert.deepEqual(cmp.deltas[1].filesDifferent, [])
+
+    // Repeated groups report per-group stability (consistent baseline group vs divergent variant group)
+    const repCmp = buildComparison([
+      { ...arms[0], name: 'baseline-1', group: 'baseline', repeat: 1 },
+      { ...arms[2], name: 'baseline-2', group: 'baseline', repeat: 2 },
+      { ...arms[0], name: 'noisy-1', group: 'noisy', repeat: 1 },
+      { ...arms[1], name: 'noisy-2', group: 'noisy', repeat: 2 }
+    ])
+    assert.deepEqual(repCmp.stability, [
+      { group: 'baseline', runs: 2, allSameStatus: true, allSameFinalText: true, allSameWorkspace: true },
+      { group: 'noisy', runs: 2, allSameStatus: true, allSameFinalText: true, allSameWorkspace: false }
+    ])
 
     // Direct compareWorkspaces works solely from final Git trees without candidateFiles or snapshot metadata
     const direct = compareWorkspaces(dirBase, dirVar)

@@ -57,8 +57,28 @@ export function buildComparison(arms, { compareFs = compareWorkspaces, maxPatchB
     }
   })
 
+  const groups = new Map()
+  for (const arm of arms) {
+    if (!arm.group) continue
+    if (!groups.has(arm.group)) groups.set(arm.group, [])
+    groups.get(arm.group).push(arm)
+  }
+  const stability = []
+  for (const [group, members] of groups) {
+    if (members.length < 2) continue
+    const [first, ...rest] = members
+    stability.push({
+      group,
+      runs: members.length,
+      allSameStatus: rest.every(m => m.result.status === first.result.status),
+      allSameFinalText: rest.every(m => m.result.finalText === first.result.finalText),
+      allSameWorkspace: rest.every(m => compareFs(first.result.cwd, m.result.cwd, { maxPatchBytes }).sameWorkspace)
+    })
+  }
+
   return {
     baseline: baseline.name,
-    deltas
+    deltas,
+    ...(stability.length && { stability })
   }
 }

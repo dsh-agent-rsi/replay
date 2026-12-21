@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { attachWorkspaceDiffs, buildComparison } from './compare.mjs'
-import { defaultStore, gitRoot, outside, realpath, samePath } from './snapshots.mjs'
+import { defaultStore, gitRoot, NOT_RESTORED, outside, realpath, samePath } from './snapshots.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 const pluginPath = fileURLToPath(new URL('./plugin.mjs', import.meta.url)).replaceAll('\\', '/')
@@ -19,11 +19,11 @@ const actions = {
   replay: ['id', 'at', 'event', 'turn', 'count', 'store', 'text'],
   fork: ['id', 'at', 'event', 'turn', 'store', 'out'],
   run: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'account', ...variantFields],
-  compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'account', 'variants', 'name', ...variantFields]
+  compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'account', 'variants', 'name', 'repeats', ...variantFields]
 }
 
 const boolFields = new Set(['account', 'text'])
-const intFields = new Set(['count', 'turn', 'event', 'at', 'maxSteps'])
+const intFields = new Set(['count', 'turn', 'event', 'at', 'maxSteps', 'repeats'])
 const freeTextFields = new Set(['prompt', 'inject', 'system'])
 const armAllowedFields = new Set(['name', 'maxSteps', 'account', 'out', ...variantFields])
 
@@ -35,7 +35,7 @@ const help = `dsh-replay (dsh-rsi-replay) ${pkg.version}
   fork --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR]
   run --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--account]
       [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE]
-  compare --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--account]
+  compare --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--account] [--repeats N]
       (--variants FILE | [--name LABEL] [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE])
   --json    Read one request from stdin. See PROTOCOL.md.
   --version Print version.
@@ -120,9 +120,9 @@ function extractVariant(obj) {
   return Object.keys(variant).length ? variant : null
 }
 
-function normalizeArmList(rawList) {
-  if (!Array.isArray(rawList) || rawList.length < 2 || rawList.length > 10)
-    throw new Error('variants must be an array of 2 to 10 arm definitions')
+function normalizeArmList(rawList, { minArms = 2 } = {}) {
+  if (!Array.isArray(rawList) || rawList.length < minArms || rawList.length > 10)
+    throw new Error(`variants must be an array of ${minArms} to 10 arm definitions`)
   const seen = new Set()
   return rawList.map((entry, idx) => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry))
@@ -147,6 +147,20 @@ function normalizeArmList(rawList) {
   })
 }
 
+function expandRepeatedArms(armsSpec, repeats = 1) {
+  if (repeats === 1) return armsSpec
+  if (armsSpec.length * repeats < 2 || armsSpec.length * repeats > 10)
+    throw new Error('Total comparison arms (variants * repeats) must be between 2 and 10')
+  const expanded = []
+  for (const arm of armsSpec) {
+    if (arm.out) throw new Error('Cannot combine per-arm out with repeats > 1')
+    for (let r = 1; r <= repeats; r++) {
+      expanded.push({ ...arm, name: `${arm.name}-${r}`, group: arm.name, repeat: r })
+    }
+  }
+  return expanded
+}
+
 export function validateInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       typeof input.action !== 'string' || !Object.hasOwn(actions, input.action))
@@ -163,11 +177,12 @@ export function validateInput(input) {
     throw new Error('Specify exactly one turn or event')
 
   const clean = {}
+  let rawVariants = null
   for (const [field, value] of Object.entries(options)) {
     if (!actions[action].includes(field)) throw new Error('Unsupported option ' + field)
     if (field === 'variants') {
       if (Array.isArray(value)) {
-        clean.variants = normalizeArmList(value)
+        rawVariants = value
       } else if (typeof value === 'string' && value.trim() && !value.startsWith('-') && !/[\r\n\0]/.test(value)) {
         clean.variantsFile = value
       } else {
@@ -184,22 +199,35 @@ export function validateInput(input) {
   }
 
   if (action === 'compare') {
+    const repeats = clean.repeats ?? 1
+    if (repeats > 10) throw new Error('repeats must be between 1 and 10')
+    if (rawVariants) clean.variants = normalizeArmList(rawVariants, { minArms: repeats >= 2 ? 1 : 2 })
+
     const hasInlineVariant = variantFields.some(f => clean[f] !== undefined)
     if (clean.variants || clean.variantsFile) {
       if (hasInlineVariant || clean.name !== undefined)
         throw new Error('Cannot combine variants list with inline variant flags')
     } else {
       const variant = extractVariant(clean)
-      if (!variant) throw new Error('Specify at least one variant option or pass --variants')
-      const label = clean.name || 'variant'
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(label))
-        throw new Error('Variant name must start with a letter or digit and only contain letters, digits, ., _, and -')
-      if (label === 'baseline') throw new Error('Treatment variant name cannot be baseline')
-      clean.variants = [
-        { name: 'baseline', variant: null },
-        { name: label, variant }
-      ]
+      if (!variant) {
+        if (repeats < 2)
+          throw new Error('Specify at least one variant option, pass --variants, or set --repeats >= 2')
+        const label = clean.name || 'baseline'
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(label))
+          throw new Error('Variant name must start with a letter or digit and only contain letters, digits, ., _, and -')
+        clean.variants = [{ name: label, variant: null }]
+      } else {
+        const label = clean.name || 'variant'
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(label))
+          throw new Error('Variant name must start with a letter or digit and only contain letters, digits, ., _, and -')
+        if (label === 'baseline') throw new Error('Treatment variant name cannot be baseline')
+        clean.variants = [
+          { name: 'baseline', variant: null },
+          { name: label, variant }
+        ]
+      }
     }
+    if (clean.variants) clean.variants = expandRepeatedArms(clean.variants, repeats)
   }
 
   return { action, options: clean }
@@ -327,7 +355,8 @@ function resolveVariantPatch(variant) {
   if (!variant?.patch) return null
   const resolved = resolve(variant.patch)
   if (!existsSync(resolved)) throw new Error('Variant patch file not found: ' + resolved)
-  return resolved
+  const sha256 = createHash('sha256').update(readFileSync(resolved)).digest('hex')
+  return { path: resolved, sha256 }
 }
 
 function withTempPatch(patch, fn) {
@@ -359,6 +388,7 @@ function runDshAction(action, patch, { cwd, extraPatches = [] } = {}) {
 }
 
 function runRecord(options) {
+  const started = Date.now()
   const root = resolveRepoRoot()
   const store = options.store ? resolve(options.store) : (resolveEnvStore() || defaultStore(root))
   outside(root, store)
@@ -408,8 +438,10 @@ function runRecord(options) {
     }
     if (!sessionId) throw new Error('DSH did not report a session ID')
 
+    const finished = Date.now()
     return {
       schemaVersion: 1,
+      engineVersion: pkg.version,
       action: 'record',
       id: sessionId,
       store,
@@ -418,14 +450,20 @@ function runRecord(options) {
       reason,
       finalText,
       checkpoints,
-      missingCheckpoints
+      missingCheckpoints,
+      startedAt: new Date(started).toISOString(),
+      finishedAt: new Date(finished).toISOString(),
+      timing: { totalMs: finished - started }
     }
   })
 }
 
 function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account, variant }) {
+  const started = Date.now()
   const extraPatch = resolveVariantPatch(variant)
-  const resolvedVariant = variant ? { ...variant, ...(extraPatch && { patch: extraPatch }) } : null
+  const resolvedVariant = variant
+    ? { ...variant, ...(extraPatch && { patch: extraPatch.path, patchSha256: extraPatch.sha256 }) }
+    : null
 
   const forkConfig = {
     action: 'run',
@@ -438,7 +476,9 @@ function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account,
     ...(resolvedVariant?.prompt && { prompt: resolvedVariant.prompt })
   }
   const forkPatch = buildPatch('run', forkConfig, Boolean(account))
+  const forkStart = Date.now()
   const branch = runDshAction('run', forkPatch)
+  const forkMs = Date.now() - forkStart
   if (branch.status !== 'forked' || (explicitOut && !samePath(branch.cwd, explicitOut)))
     throw new Error('Unexpected fork result')
 
@@ -448,20 +488,33 @@ function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account,
     maxSteps: maxSteps ?? 1,
     ...(resolvedVariant && { variant: resolvedVariant })
   }, Boolean(account))
-  return runDshAction('run', drivePatch, {
+  const runStart = Date.now()
+  const result = runDshAction('run', drivePatch, {
     cwd: branch.cwd,
-    extraPatches: extraPatch ? [extraPatch] : []
+    extraPatches: extraPatch ? [extraPatch.path] : []
   })
+  const finished = Date.now()
+  const runMs = finished - runStart
+  return {
+    ...result,
+    engineVersion: pkg.version,
+    startedAt: new Date(started).toISOString(),
+    finishedAt: new Date(finished).toISOString(),
+    timing: { forkMs, runMs, totalMs: finished - started }
+  }
 }
 
 function runCompare(options) {
+  const started = Date.now()
+  const repeats = options.repeats ?? 1
   let armsSpec = options.variants
   if (options.variantsFile) {
     const filePath = resolve(options.variantsFile)
     let raw
     try { raw = JSON.parse(readFileSync(filePath, 'utf8')) }
     catch { throw new Error('Failed to parse variants JSON file: ' + filePath) }
-    armsSpec = normalizeArmList(Array.isArray(raw) ? raw : raw?.variants)
+    const baseArms = normalizeArmList(Array.isArray(raw) ? raw : raw?.variants, { minArms: repeats >= 2 ? 1 : 2 })
+    armsSpec = expandRepeatedArms(baseArms, repeats)
   }
 
   // Validate all variant patch files up front before spending any model credits.
@@ -485,14 +538,25 @@ function runCompare(options) {
       account: arm.account ?? options.account ?? false,
       variant: arm.variant
     })
-    executed.push({ name: arm.name, variant: arm.variant, result })
+    executed.push({
+      name: arm.name,
+      ...(arm.group && { group: arm.group, repeat: arm.repeat }),
+      variant: arm.variant,
+      result
+    })
   }
 
+  const diffStart = Date.now()
   const arms = attachWorkspaceDiffs(executed)
   const comparison = buildComparison(arms)
+  const finished = Date.now()
+  const diffMs = finished - diffStart
+  const forkMs = arms.reduce((sum, a) => sum + (a.result.timing?.forkMs ?? 0), 0)
+  const runMs = arms.reduce((sum, a) => sum + (a.result.timing?.runMs ?? 0), 0)
   const first = arms[0].result
   return {
     schemaVersion: 1,
+    engineVersion: pkg.version,
     action: 'compare',
     parent: options.id,
     at: first.at,
@@ -501,8 +565,14 @@ function runCompare(options) {
     step: first.step,
     store: first.store,
     ...(outRoot && { out: outRoot }),
+    ...(repeats > 1 && { repeats }),
+    notRestored: NOT_RESTORED,
+    startedAt: new Date(started).toISOString(),
+    finishedAt: new Date(finished).toISOString(),
+    timing: { forkMs, runMs, diffMs, totalMs: finished - started },
     arms: arms.map(a => ({
       name: a.name,
+      ...(a.group && { group: a.group, repeat: a.repeat }),
       variant: a.variant,
       ...a.result,
       workspaceDiff: a.workspaceDiff

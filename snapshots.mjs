@@ -111,6 +111,8 @@ function writeWorktreeTree(root) {
   } finally { rmSync(index, { force: true }) }
 }
 
+export const NOT_RESTORED = Object.freeze(['gitignored_files', 'env_vars', 'external_side_effects'])
+
 export function capture(store, header, event) {
   if (!['step/start', 'step/end'].includes(event.type)) throw new Error('Expected a step boundary')
   const cwd = realpath(header.cwd)
@@ -124,6 +126,8 @@ export function capture(store, header, event) {
   const name = key(header, event.seq)
   const isolated = (args, input) => git(root, ['--git-dir=' + db, '--work-tree=' + root, ...args], input)
   const { trackedFiles, untrackedFiles } = collectWorktreePaths(root)
+  const ignoredEntries = git(root, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'])
+    .split('\0').filter(Boolean)
   const allFiles = [...trackedFiles, ...untrackedFiles]
   const files = allFiles.length ? allFiles.join('\0') + '\0' : ''
   // Use a private index for each capture, even with parallel sessions.
@@ -138,7 +142,7 @@ export function capture(store, header, event) {
   const commit = isolated(['commit-tree', tree, '-m', name]).trim()
   isolated(['update-ref', 'refs/heads/' + name, commit, ''])
   const info = { seq: event.seq, type: event.type, turn: event.data.turn, step: event.data.step,
-    commit, tree, untracked: untrackedFiles.length, scope: 'worktree-non-ignored' }
+    commit, tree, untracked: untrackedFiles.length, ignored: ignoredEntries.length, scope: 'worktree-non-ignored' }
   writeFileSync(join(store, name + '.json'), JSON.stringify(info), { flag: 'wx' })
   return info
 }
