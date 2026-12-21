@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-21
+
+### Fixed
+- Fixed `workspaceDiff` and `compareWorkspaces` misreporting `sameWorkspace: true` when an agent executes `git commit` (or `git commit --amend`) inside a replay branch: `workspaceDiff` now diffs against the immutable checkpoint `snapshot.tree` / `snapshot.commit` (with `snapshots.git/objects` attached via `GIT_ALTERNATE_OBJECT_DIRECTORIES`), and `compareWorkspaces` compares final non-ignored Git trees directly across arms instead of relying on `HEAD`-relative changed-file lists.
+- Isolated internal `git diff` calls with `--no-ext-diff --no-color --no-renames` and `-c commit.gpgSign=false` so user global Git settings (`diff.external`, `color.diff=always`, `commit.gpgSign=true`) cannot corrupt replay diffs or break tests.
+- Fixed launching Windows Desktop DSH (Electron) and other `.cmd`/`.bat` wrappers installed under paths containing spaces (e.g. `C:\Users\<user>\AppData\Local\Programs\DeepSeek Harness\dsh.cmd`) by wrapping `cmd.exe /d /s /c` invocations with outer quotes and `windowsVerbatimArguments: true`, tightening `parseWin32Shim` to Node/npm/pnpm shims only, and preferring `.exe`/`.cmd`/`.bat` over extensionless POSIX shims when `DSH_BIN` specifies a path.
+- Added Windows CI integration coverage for spaced Desktop-style `.cmd` wrappers and unit test isolation from global Git signing/hooks configuration.
+
 ## [0.1.2] - 2026-12-21
 
 ### Added
