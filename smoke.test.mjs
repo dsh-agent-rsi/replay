@@ -20,7 +20,7 @@ function cleanEnv(extra = {}) {
 }
 
 function git(cwd, args) {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.autocrlf=false', ...args], {
     cwd, encoding: 'utf8', env: cleanEnv({
       GIT_AUTHOR_NAME: 'Test', GIT_COMMITTER_NAME: 'Test',
       GIT_AUTHOR_EMAIL: 'test@localhost', GIT_COMMITTER_EMAIL: 'test@localhost'
@@ -28,11 +28,28 @@ function git(cwd, args) {
   })
 }
 
+const isWin = process.platform === 'win32'
+
 function runCli(args, { cwd, env, input, bin } = {}) {
   const cmd = bin || process.execPath
   const cmdArgs = bin ? args : [cliPath, ...args]
   return spawnSync(cmd, cmdArgs, {
-    cwd, env: cleanEnv(env), input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024
+    cwd, env: cleanEnv(env), input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    ...(bin && isWin && { shell: true })
+  })
+}
+
+function runDsh(args, { cwd, env } = {}) {
+  return spawnSync('dsh', args, {
+    cwd, env: cleanEnv(env), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    ...(isWin && { shell: true })
+  })
+}
+
+function runNpm(args, { cwd, env } = {}) {
+  return execFileSync('npm', args, {
+    cwd, encoding: 'utf8', env: cleanEnv(env),
+    ...(isWin && { shell: true })
   })
 }
 
@@ -97,10 +114,10 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
       `      name: '${fixturePath.replaceAll("'", "''")}'`
     ].join('\n') + '\n')
 
-    const seedRes = spawnSync('dsh', ['headless', '--patch', recordPatch, '--patch', seedPatch, 'fixture'], {
-      cwd: sb.source, env: cleanEnv(env), encoding: 'utf8'
+    const seedRes = runDsh(['headless', '--patch', recordPatch, '--patch', seedPatch, 'fixture'], {
+      cwd: sb.source, env
     })
-    assert.equal(seedRes.status, 0, `Seed failed:\n${seedRes.stderr}`)
+    assert.equal(seedRes.status, 0, `Seed failed:\n${seedRes.stderr}\n${seedRes.error?.message ?? ''}`)
     const id = 'session-replay-test'
 
     // 2. Install offline test stream and test zero-config `record` + default store + default out!
@@ -293,8 +310,8 @@ test('packed tarball works both via standalone npm install (dsh-replay) and via 
   try {
     const packDir = join(sb.root, 'pack')
     mkdirSync(packDir)
-    const packed = execFileSync('npm', ['pack', '--silent', '--pack-destination', packDir], {
-      cwd: repoDir, encoding: 'utf8', env: cleanEnv()
+    const packed = runNpm(['pack', '--silent', '--pack-destination', packDir], {
+      cwd: repoDir
     }).trim().split(/\r?\n/).at(-1)
     tarball = join(packDir, packed)
     assert.ok(existsSync(tarball), 'Tarball should exist')
@@ -306,11 +323,11 @@ test('packed tarball works both via standalone npm install (dsh-replay) and via 
     // Route A: Standalone npm install exposes dsh-replay & dsh-rsi-replay with zero DSH plugin setup
     const standalone = join(sb.root, 'standalone')
     mkdirSync(standalone)
-    execFileSync('npm', ['install', '--no-audit', '--no-fund', '--prefix', standalone, tarball], {
-      cwd: standalone, encoding: 'utf8', env: cleanEnv()
+    runNpm(['install', '--no-audit', '--no-fund', '--prefix', standalone, tarball], {
+      cwd: standalone
     })
-    const binShort = join(standalone, 'node_modules', '.bin', process.platform === 'win32' ? 'dsh-replay.cmd' : 'dsh-replay')
-    const binLong = join(standalone, 'node_modules', '.bin', process.platform === 'win32' ? 'dsh-rsi-replay.cmd' : 'dsh-rsi-replay')
+    const binShort = join(standalone, 'node_modules', '.bin', isWin ? 'dsh-replay.cmd' : 'dsh-replay')
+    const binLong = join(standalone, 'node_modules', '.bin', isWin ? 'dsh-rsi-replay.cmd' : 'dsh-rsi-replay')
     assert.ok(existsSync(binShort))
     assert.ok(existsSync(binLong))
 
@@ -318,7 +335,10 @@ test('packed tarball works both via standalone npm install (dsh-replay) and via 
     assert.equal(ver.status, 0)
     assert.match(ver.stdout.trim(), /^\d+\.\d+\.\d+/)
 
-    const rec = runCliJson(['record', 'Check the first version'], { cwd: sb.source, env, bin: binShort })
+    const rec = runCliJson(['--json'], {
+      cwd: sb.source, env, bin: binShort,
+      input: JSON.stringify({ action: 'record', prompt: 'Check the first version' })
+    })
     assert.equal(rec.status, 'completed')
     assert.equal(rec.finalText, 'observed first')
     assert.ok(rec.checkpoints.length >= 2)
@@ -330,10 +350,10 @@ test('packed tarball works both via standalone npm install (dsh-replay) and via 
     // Route B: DSH plugin install (`dsh plugin --profile headless add <tarball>`) + ambient DSH_REPLAY_STORE
     const pluginHome = join(sb.root, 'plugin-home')
     const pluginEnv = { DSH_HOME: pluginHome }
-    const addRes = spawnSync('dsh', ['plugin', '--profile', 'headless', 'add', tarball], {
-      cwd: sb.source, env: cleanEnv(pluginEnv), encoding: 'utf8'
+    const addRes = runDsh(['plugin', '--profile', 'headless', 'add', tarball], {
+      cwd: sb.source, env: pluginEnv
     })
-    assert.equal(addRes.status, 0, `dsh plugin add failed:\n${addRes.stdout}\n${addRes.stderr}`)
+    assert.equal(addRes.status, 0, `dsh plugin add failed:\n${addRes.stdout}\n${addRes.stderr}\n${addRes.error?.message ?? ''}`)
 
     const ambientStore = join(sb.root, 'ambient-store')
     writeFileSync(join(pluginHome, 'profiles', 'headless', 'cordis.patch.yml'), [
@@ -346,15 +366,15 @@ test('packed tarball works both via standalone npm install (dsh-replay) and via 
       `      name: '${streamPath.replaceAll("'", "''")}'`
     ].join('\n') + '\n')
 
-    const ambientRun = spawnSync('dsh', ['headless', '--json', 'Check the first version'], {
-      cwd: sb.source, env: cleanEnv({ ...pluginEnv, DSH_REPLAY_STORE: ambientStore }), encoding: 'utf8'
+    const ambientRun = runDsh(['headless', '--json', 'Check the first version'], {
+      cwd: sb.source, env: { ...pluginEnv, DSH_REPLAY_STORE: ambientStore }
     })
-    assert.equal(ambientRun.status, 0, `Ambient dsh run failed:\n${ambientRun.stderr}`)
+    assert.equal(ambientRun.status, 0, `Ambient dsh run failed:\n${ambientRun.stderr}\n${ambientRun.error?.message ?? ''}`)
     const sessionEv = ambientRun.stdout.trim().split(/\r?\n/).map(l => JSON.parse(l)).find(e => e.type === 'session')
     assert.ok(sessionEv?.sessionId)
 
     const pluginBin = join(pluginHome, 'profiles', 'headless', 'node_modules', '.bin',
-      process.platform === 'win32' ? 'dsh-rsi-replay.cmd' : 'dsh-rsi-replay')
+      isWin ? 'dsh-rsi-replay.cmd' : 'dsh-rsi-replay')
     const probe = runCliJson(['--json'], {
       cwd: sb.source, env: pluginEnv, bin: pluginBin,
       input: JSON.stringify({ action: 'replay', id: sessionEv.sessionId, turn: 1, store: ambientStore })

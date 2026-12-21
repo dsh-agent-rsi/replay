@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="DSH Replay — Checkpoint, fork, and run controlled A/B variants on DeepSeek Harness trajectories">
+  <defs>
+    <linearGradient id="bg-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFF"/>
+      <stop offset="55%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F1F7FE"/>
+    </linearGradient>
+    <radialGradient id="glow-blue" cx="18%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#4D6BFE" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#4D6BFE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-teal" cx="85%" cy="55%" r="32%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="brand-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B5BFF"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="icon-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B5BFF"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="branch-b" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <pattern id="dots-light" x="0" y="0" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#CBD5E1" fill-opacity="0.55"/>
+    </pattern>
+    <filter id="card-shadow" x="-10%" y="-15%" width="120%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <filter id="icon-shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#3B5BFF" flood-opacity="0.25"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="1198" height="298" rx="22" fill="url(#bg-light)" stroke="#E2E8F0" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1198" height="298" rx="22" fill="url(#dots-light)"/>
+  <rect x="1" y="1" width="1198" height="298" rx="22" fill="url(#glow-blue)"/>
+  <rect x="1" y="1" width="1198" height="298" rx="22" fill="url(#glow-teal)"/>
+
+  <!-- Left Brand Emblem -->
+  <g transform="translate(64, 82)" filter="url(#icon-shadow)">
+    <rect x="0" y="0" width="136" height="136" rx="32" fill="url(#icon-bg)"/>
+    <rect x="1.5" y="1.5" width="133" height="133" rx="30.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.5"/>
+
+    <!-- Rewind arc -->
+    <path d="M 96 34 A 42 42 0 1 0 110 68" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="4.5" stroke-linecap="round"/>
+    <path d="M 93 23 L 98 36 L 84 37" fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Checkpoint stem + counterfactual fork -->
+    <line x1="34" y1="68" x2="62" y2="68" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
+    <path d="M 62 68 C 76 68, 78 48, 98 48" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+    <path d="M 62 68 C 76 68, 78 88, 98 88" fill="none" stroke="#67E8F9" stroke-width="5.5" stroke-linecap="round"/>
+
+    <!-- Nodes -->
+    <circle cx="34" cy="68" r="6" fill="#FFFFFF" fill-opacity="0.85"/>
+    <circle cx="62" cy="68" r="9" fill="#FFFFFF"/>
+    <circle cx="62" cy="68" r="4" fill="#2563EB"/>
+    <circle cx="100" cy="48" r="7" fill="#FFFFFF"/>
+    <rect x="93" y="81" width="14" height="14" rx="4" transform="rotate(45 100 88)" fill="#34D399" stroke="#FFFFFF" stroke-width="2"/>
+  </g>
+
+  <!-- Center Wordmark & Subtitle -->
+  <g transform="translate(232, 74)">
+    <!-- Eyebrow Pill -->
+    <rect x="0" y="0" width="292" height="28" rx="14" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+    <circle cx="16" cy="14" r="4" fill="#4D6BFE"/>
+    <text x="29" y="18.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.08em" fill="#3730A3">DEEPSEEK HARNESS · REPLAY ENGINE</text>
+
+    <!-- Title -->
+    <text x="0" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="60" font-weight="800" letter-spacing="-0.03em">
+      <tspan fill="#0F172A">DSH </tspan><tspan fill="url(#brand-grad)">Replay</tspan>
+    </text>
+
+    <!-- Subtitle -->
+    <text x="2" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="17" font-weight="500" fill="#475569">
+      Git checkpoints, deterministic forks &amp; controlled A/B variants.
+    </text>
+  </g>
+
+  <!-- Right Minimalist Trajectory DAG Card -->
+  <g transform="translate(792, 46)" filter="url(#card-shadow)">
+    <rect x="0" y="0" width="352" height="208" rx="16" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2"/>
+    <!-- Card header -->
+    <circle cx="20" cy="20" r="4.5" fill="#CBD5E1"/>
+    <circle cx="34" cy="20" r="4.5" fill="#CBD5E1"/>
+    <circle cx="48" cy="20" r="4.5" fill="#CBD5E1"/>
+    <text x="334" y="24" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#64748B">dsh-replay compare</text>
+    <line x1="0" y1="38" x2="352" y2="38" stroke="#F1F5F9" stroke-width="1"/>
+
+    <!-- Graph lines -->
+    <line x1="36" y1="118" x2="122" y2="118" stroke="#94A3B8" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M 122 118 C 156 118, 160 80, 198 80 L 216 80" fill="none" stroke="#4D6BFE" stroke-width="3" stroke-linecap="round"/>
+    <path d="M 122 118 C 156 118, 160 156, 198 156 L 216 156" fill="none" stroke="url(#branch-b)" stroke-width="3" stroke-linecap="round"/>
+
+    <!-- Step 1 node -->
+    <circle cx="36" cy="118" r="6" fill="#94A3B8"/>
+    <text x="36" y="142" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">step 1</text>
+
+    <!-- Checkpoint fork node -->
+    <circle cx="122" cy="118" r="11" fill="#EEF2FF" stroke="#4D6BFE" stroke-width="2.5"/>
+    <circle cx="122" cy="118" r="4" fill="#4D6BFE"/>
+    <text x="122" y="146" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#3B5BFF">step/end</text>
+
+    <!-- Baseline arm pill -->
+    <circle cx="204" cy="80" r="5" fill="#4D6BFE"/>
+    <rect x="218" y="64" width="114" height="32" rx="8" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+    <text x="275" y="84" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#1D4ED8">A · baseline</text>
+
+    <!-- Variant arm pill -->
+    <circle cx="204" cy="156" r="5" fill="#10B981"/>
+    <rect x="218" y="140" width="114" height="32" rx="8" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+    <text x="275" y="160" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#047857">B · +inject</text>
+
+    <!-- Footer status -->
+    <text x="20" y="192" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">Δ tokens · Δ tools · crossDiff</text>
+  </g>
+</svg>

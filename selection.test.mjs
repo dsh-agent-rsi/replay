@@ -76,15 +76,17 @@ test('CLI parser supports positional record prompt, flags, and rejects conflicts
 })
 
 test('defaultStore is deterministic per repo and isolated under DSH_HOME', async () => {
+  const { join, resolve, sep } = await import('node:path')
   const { defaultStore } = await import('./snapshots.mjs')
   const prev = process.env.DSH_HOME
   try {
-    process.env.DSH_HOME = '/tmp/fake-dsh-home'
+    const fakeHome = resolve('/tmp/fake-dsh-home')
+    process.env.DSH_HOME = fakeHome
     const a = defaultStore('/tmp/repo-a')
     const b = defaultStore('/tmp/repo-b')
     assert.notEqual(a, b)
     assert.equal(a, defaultStore('/tmp/repo-a'))
-    assert.ok(a.startsWith('/tmp/fake-dsh-home/replay-stores/'))
+    assert.ok(a.startsWith(join(fakeHome, 'replay-stores') + sep))
   } finally {
     if (prev === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prev

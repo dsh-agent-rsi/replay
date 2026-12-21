@@ -1,6 +1,26 @@
-# DSH Replay
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.svg">
+  <img alt="DSH Replay — Git checkpoints, deterministic forks & controlled A/B variants" src="./assets/banner-light.svg">
+</picture>
 
-[简体中文](README.zh-CN.md) · [JSON protocol](PROTOCOL.md) · [MIT](LICENSE)
+<div align="center">
+  <p>
+    <strong>English</strong> |
+    <a href="README.zh-CN.md">简体中文</a> |
+    <a href="PROTOCOL.md">JSON Protocol (v1)</a> |
+    <a href="CHANGELOG.md">Changelog</a>
+  </p>
+  <p>
+    <a href="https://www.npmjs.com/package/@dsh-agent-rsi/replay"><img src="https://img.shields.io/npm/v/%40dsh-agent-rsi%2Freplay?style=flat&logo=npm&color=cb3837" alt="npm version"></a>
+    <a href="https://github.com/dsh-agent-rsi/replay/actions/workflows/ci.yml"><img src="https://github.com/dsh-agent-rsi/replay/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+    <a href="https://github.com/dsh-agent-rsi/replay"><img src="https://img.shields.io/github/stars/dsh-agent-rsi/replay?style=flat&logo=github" alt="GitHub stars"></a>
+    <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white" alt="Node.js 22+"></a>
+    <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/DSH-0.3.x-4D6BFE" alt="DeepSeek Harness 0.3.x"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/github/license/dsh-agent-rsi/replay" alt="MIT License"></a>
+  </p>
+</div>
+
+# DSH Replay
 
 Inspect a DeepSeek Harness session by turn or event. Record Git checkpoints, then run a bounded branch in a new working directory. The original session, source files and staging area stay in place.
 

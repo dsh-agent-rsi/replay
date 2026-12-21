@@ -11,7 +11,7 @@
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "files": [
     "plugin.mjs", "runner.mjs", "snapshots.mjs", "selection.mjs", "compare.mjs",
-    "cordis.patch.yml", "cli.mjs", "CHANGELOG.md", "README.zh-CN.md", "PROTOCOL.md", "PROTOCOL.zh-CN.md"
+    "cordis.patch.yml", "cli.mjs", "assets/", "CHANGELOG.md", "README.zh-CN.md", "PROTOCOL.md", "PROTOCOL.zh-CN.md"
   ],
   "scripts": {
     "test": "node --test selection.test.mjs",

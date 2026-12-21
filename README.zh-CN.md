@@ -1,6 +1,26 @@
-# DSH Replay
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.svg">
+  <img alt="DSH Replay — Git 快照、确定性分叉与受控 A/B 变体实验引擎" src="./assets/banner-light.svg">
+</picture>
 
-[English](README.md) · [JSON 协议](PROTOCOL.zh-CN.md) · [MIT 许可](LICENSE)
+<div align="center">
+  <p>
+    <a href="README.md">English</a> |
+    <strong>简体中文</strong> |
+    <a href="PROTOCOL.zh-CN.md">JSON 协议 (v1)</a> |
+    <a href="CHANGELOG.md">更新日志</a>
+  </p>
+  <p>
+    <a href="https://www.npmjs.com/package/@dsh-agent-rsi/replay"><img src="https://img.shields.io/npm/v/%40dsh-agent-rsi%2Freplay?style=flat&logo=npm&color=cb3837" alt="npm 版本"></a>
+    <a href="https://github.com/dsh-agent-rsi/replay/actions/workflows/ci.yml"><img src="https://github.com/dsh-agent-rsi/replay/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI 状态"></a>
+    <a href="https://github.com/dsh-agent-rsi/replay"><img src="https://img.shields.io/github/stars/dsh-agent-rsi/replay?style=flat&logo=github" alt="GitHub stars"></a>
+    <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white" alt="Node.js 22+"></a>
+    <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/DSH-0.3.x-4D6BFE" alt="DeepSeek Harness 0.3.x"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/github/license/dsh-agent-rsi/replay" alt="MIT 许可"></a>
+  </p>
+</div>
+
+# DSH Replay
 
 通过 Turn 或 Event 查看 DeepSeek Harness 的历史轨迹。录制时，插件将 DSH 事件与 Git 快照关联起来。重跑时，插件在新目录中创建独立分支，保留原会话、源文件和暂存区。
 
