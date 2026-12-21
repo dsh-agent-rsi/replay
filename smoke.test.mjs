@@ -60,7 +60,7 @@ function runCliJson(args, opts) {
 }
 
 function makeSandbox() {
-  const base = realpathSync(tmpdir())
+  const base = (realpathSync.native ?? realpathSync)(tmpdir())
   const root = join(base, `dsh-replay-test-${randomUUID()}`)
   const home = join(root, 'home')
   const source = join(root, 'repo')

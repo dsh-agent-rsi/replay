@@ -24,13 +24,33 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Cache DeepSeek Harness toolchain
+        id: dsh-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.dsh-ci-tools
+          key: dsh-tools-${{ runner.os }}-node22-0.3.0-rc.4-v1
+
       - name: Install pnpm and DeepSeek Harness
+        if: steps.dsh-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          npm install -g --no-audit --no-fund pnpm @deepseek-ai/dsh@0.3.0-rc.4
-          pnpm --version
-          dsh --version
+          mkdir -p ~/.dsh-ci-tools
+          npm install --prefix ~/.dsh-ci-tools --no-audit --no-fund pnpm @deepseek-ai/dsh@0.3.0-rc.4
+
+      - name: Add toolchain to PATH
+        shell: bash
+        run: |
+          BIN_DIR="$(cd ~/.dsh-ci-tools/node_modules/.bin && pwd)"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            cygpath -w "${BIN_DIR}" >> "${GITHUB_PATH}"
+          else
+            echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          fi
 
       - name: Run unit and DSH integration tests
         shell: bash
-        run: npm run test:all
+        run: |
+          pnpm --version
+          dsh --version
+          npm run test:all

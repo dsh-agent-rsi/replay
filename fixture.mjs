@@ -1,6 +1,7 @@
 // Integration fixture only. Runs under an isolated DSH_HOME with headless-runner disabled.
 import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { samePath } from './snapshots.mjs'
 export const name = 'replay-fixture'
 export const inject = ['sessionData', 'sessionPersistence', 'sessions']
 export function apply(ctx) {
@@ -8,7 +9,7 @@ export function apply(ctx) {
   void seed(ctx).then(() => exit(0), err => { console.error(err); exit(1) })
 }
 async function seed(ctx) {
-  if (resolve(process.cwd(), '../home') !== process.env.DSH_HOME ||
+  if (!process.env.DSH_HOME || !samePath(resolve(process.cwd(), '../home'), process.env.DSH_HOME) ||
       !process.cwd().includes('dsh-replay-test-')) throw new Error('Run via smoke.test.mjs')
   const d = await ctx.sessionData.create('session-replay-test', { cwd: process.cwd() })
   const s = ctx.sessions.prepare(d, { mode: 'create' })

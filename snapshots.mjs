@@ -16,17 +16,30 @@ function git(cwd, args, input, index) {
   })
 }
 
+export function realpath(p) {
+  return (realpathSync.native ?? realpathSync)(p)
+}
+
+function normCase(p) {
+  return process.platform === 'win32' ? p.toLowerCase() : p
+}
+
+export function samePath(a, b) {
+  const norm = p => normCase(existsSync(p) ? realpath(p) : resolve(p))
+  return norm(a) === norm(b)
+}
+
 export function dshHome() {
   return resolve(process.env.DSH_HOME || join(homedir(), '.dsh'))
 }
 
 export function gitRoot(cwd) {
-  const dir = realpathSync(cwd)
-  return realpathSync(git(dir, ['rev-parse', '--show-toplevel']).trimEnd())
+  const dir = realpath(cwd)
+  return realpath(git(dir, ['rev-parse', '--show-toplevel']).trimEnd())
 }
 
 export function defaultStore(root) {
-  const canonical = existsSync(root) ? realpathSync(root) : resolve(root)
+  const canonical = normCase(existsSync(root) ? realpath(root) : resolve(root))
   const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 16)
   return join(dshHome(), 'replay-stores', hash)
 }
@@ -39,7 +52,7 @@ export function defaultOut(id) {
 }
 
 export function outside(root, other) {
-  const rel = relative(root, other)
+  const rel = relative(normCase(root), normCase(other))
   if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep))
     throw new Error('Use a directory outside the source worktree')
 }
@@ -68,12 +81,12 @@ function collectWorktreePaths(root) {
 
 export function capture(store, header, event) {
   if (!['step/start', 'step/end'].includes(event.type)) throw new Error('Expected a step boundary')
-  const cwd = realpathSync(header.cwd)
-  const root = realpathSync(git(cwd, ['rev-parse', '--show-toplevel']).trimEnd())
-  if (relative(root, cwd)) throw new Error('Run DSH at the Git root')
+  const cwd = realpath(header.cwd)
+  const root = realpath(git(cwd, ['rev-parse', '--show-toplevel']).trimEnd())
+  if (!samePath(root, cwd)) throw new Error('Run DSH at the Git root')
   outside(root, resolve(store))
   mkdirSync(store, { recursive: true })
-  outside(root, realpathSync(store))
+  outside(root, realpath(store))
   const db = join(store, 'snapshots.git')
   if (!existsSync(db)) git(root, ['init', '--bare', '--quiet', db])
   const name = key(header, event.seq)
@@ -109,10 +122,10 @@ export function restore(store, header, event, out) {
   const db = join(store, 'snapshots.git')
   if (git(store, ['--git-dir=' + db, 'rev-parse', 'refs/heads/' + name]).trim() !== info.commit)
     throw new Error('Snapshot ref mismatch')
-  const target = resolve(realpathSync(dirname(out)), relative(dirname(out), out))
+  const target = resolve(realpath(dirname(out)), relative(dirname(out), out))
   outside(header.cwd, target)
-  if (existsSync(header.cwd)) outside(realpathSync(header.cwd), target)
-  outside(realpathSync(store), target)
+  if (existsSync(header.cwd)) outside(realpath(header.cwd), target)
+  outside(realpath(store), target)
   mkdirSync(target) // Refuse to write to any existing directory.
   git(store, ['clone', '--quiet', '--no-local', '--single-branch', '--branch', name, '--', db, target])
   git(target, ['remote', 'remove', 'origin'])
@@ -129,7 +142,7 @@ function truncatePatch(text, maxBytes) {
 }
 
 export function workspaceDiff(dir, maxPatchBytes = 32768) {
-  const root = realpathSync(dir)
+  const root = realpath(dir)
   const { trackedFiles, untrackedFiles } = collectWorktreePaths(root)
   const allFiles = [...trackedFiles, ...untrackedFiles]
   const files = allFiles.length ? allFiles.join('\0') + '\0' : ''
@@ -163,7 +176,6 @@ export function workspaceDiff(dir, maxPatchBytes = 32768) {
 }
 
 export function compareWorkspaces(dirA, dirB, candidateFiles, maxPatchBytes = 32768) {
-  const nullDev = process.platform === 'win32' ? 'NUL' : '/dev/null'
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
   const filesDifferent = []
   const patches = []
@@ -173,7 +185,7 @@ export function compareWorkspaces(dirA, dirB, candidateFiles, maxPatchBytes = 32
     const existsA = existsSync(pathA)
     const existsB = existsSync(pathB)
     if (!existsA && !existsB) continue
-    const res = spawnSync('git', ['-c', 'core.autocrlf=false', 'diff', '--no-index', '--', existsA ? pathA : nullDev, existsB ? pathB : nullDev], {
+    const res = spawnSync('git', ['-c', 'core.autocrlf=false', 'diff', '--no-index', '--', existsA ? pathA : '/dev/null', existsB ? pathB : '/dev/null'], {
       encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024,
       env: { ...env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' }
     })

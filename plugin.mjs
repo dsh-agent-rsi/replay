@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
-import { resolve, isAbsolute } from 'node:path'
-import { capture, defaultOut, defaultStore, hasSnapshot, restore } from './snapshots.mjs'
+import { existsSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
+import { capture, defaultOut, defaultStore, hasSnapshot, restore, samePath } from './snapshots.mjs'
 import { select, plan } from './selection.mjs'
 import { drive } from './runner.mjs'
 
@@ -76,11 +76,6 @@ async function query(ctx, cfg) {
     snapshot, modelCalls: 0, status: 'forked' }
 }
 
-function sameDir(a, b) {
-  const norm = p => (existsSync(p) ? realpathSync(p) : resolve(p))
-  return norm(a) === norm(b)
-}
-
 export function apply(ctx, cfg) {
   if (cfg.action === 'installed') {
     const store = process.env.DSH_REPLAY_STORE
@@ -91,7 +86,7 @@ export function apply(ctx, cfg) {
   if (cfg.action === 'recorder') {
     ctx.on('session/event', (session, event) => {
       if (!(event.type === 'step/end' || (event.type === 'step/start' && event.data.step === 1)) || !session.header.cwd ||
-          !sameDir(session.header.cwd, cfg.root) || session.header.delegationDepth > 0) return
+          !samePath(session.header.cwd, cfg.root) || session.header.delegationDepth > 0) return
       try {
         const point = capture(cfg.store, session.header, event)
         console.error(JSON.stringify({ replay: 'captured', id: session.id, ...point }))

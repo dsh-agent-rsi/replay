@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { attachWorkspaceDiffs, buildComparison } from './compare.mjs'
-import { defaultStore, gitRoot, outside } from './snapshots.mjs'
+import { defaultStore, gitRoot, outside, realpath, samePath } from './snapshots.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 const pluginPath = fileURLToPath(new URL('./plugin.mjs', import.meta.url)).replaceAll('\\', '/')
@@ -218,19 +218,25 @@ function buildPatch(action, entryConfig, account = false) {
   return patch
 }
 
+export function parseWin32Shim(cmdPath, content) {
+  const match = content.match(/"(?:%dp0%|%~dp0|%basedir%)[\\/]([^"]+\.(?:[cm]?js))"/i)
+  if (!match) return null
+  const rel = match[1].replaceAll('\\', '/')
+  return resolve(dirname(cmdPath), rel)
+}
+
 function resolveWin32Cmd(bin) {
-  const found = isAbsolute(bin) && existsSync(bin) ? bin
-    : spawnSync('where.exe', [bin], { encoding: 'utf8', windowsHide: true }).stdout
-      ?.split(/\r?\n/).map(s => s.trim()).find(Boolean)
+  const candidates = isAbsolute(bin) && existsSync(bin) ? [bin]
+    : (spawnSync('where.exe', [bin], { encoding: 'utf8', windowsHide: true }).stdout || '')
+      .split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  const found = candidates.find(p => /\.exe$/i.test(p))
+    || candidates.find(p => /\.(?:cmd|bat)$/i.test(p))
+    || candidates[0]
   if (!found) return null
   if (/\.exe$/i.test(found)) return { command: found, prefix: [] }
   if (/\.(?:cmd|bat)$/i.test(found)) {
-    const content = readFileSync(found, 'utf8')
-    const match = content.match(/"(?:%dp0%|%~dp0|%basedir%)\\([^"]+\.(?:[cm]?js))"/i)
-    if (match) {
-      const target = resolve(dirname(found), match[1])
-      if (existsSync(target)) return { command: process.execPath, prefix: [target] }
-    }
+    const target = parseWin32Shim(found, readFileSync(found, 'utf8'))
+    if (target && existsSync(target)) return { command: process.execPath, prefix: [target] }
     return { command: process.env.ComSpec || 'cmd.exe', prefix: ['/d', '/s', '/c', found] }
   }
   return { command: found, prefix: [] }
@@ -245,10 +251,14 @@ function spawnDsh(args, { cwd = process.cwd(), input } = {}) {
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     ...(input !== undefined && { input })
   }
-  let child = spawnSync(bin, args, opts)
-  if (process.platform === 'win32' && child.error && ['ENOENT', 'EINVAL'].includes(child.error.code)) {
+  let child
+  if (process.platform === 'win32') {
     const resolved = resolveWin32Cmd(bin)
-    if (resolved) child = spawnSync(resolved.command, [...resolved.prefix, ...args], opts)
+    child = resolved
+      ? spawnSync(resolved.command, [...resolved.prefix, ...args], opts)
+      : spawnSync(bin, args, opts)
+  } else {
+    child = spawnSync(bin, args, opts)
   }
   if (child.error) {
     if (child.error.code === 'ENOENT')
@@ -275,10 +285,10 @@ function resolveEnvStore() {
 }
 
 function resolveRepoRoot(cwd = process.cwd()) {
-  const physical = realpathSync(cwd)
+  const physical = realpath(cwd)
   let root
   try { root = gitRoot(physical) } catch { throw new Error('Run DSH at the Git root') }
-  if (relative(root, physical)) throw new Error('Run DSH at the Git root')
+  if (!samePath(root, physical)) throw new Error('Run DSH at the Git root')
   return root
 }
 
@@ -398,7 +408,7 @@ function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account,
   }
   const forkPatch = buildPatch('run', forkConfig, Boolean(account))
   const branch = runDshAction('run', forkPatch)
-  if (branch.status !== 'forked' || (explicitOut && branch.cwd !== explicitOut))
+  if (branch.status !== 'forked' || (explicitOut && !samePath(branch.cwd, explicitOut)))
     throw new Error('Unexpected fork result')
 
   const drivePatch = buildPatch('drive', {
@@ -516,7 +526,7 @@ export function invoke(rawInput) {
 }
 
 const isMain = Boolean(process.argv[1] && existsSync(process.argv[1]) &&
-  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)))
+  samePath(process.argv[1], fileURLToPath(import.meta.url)))
 if (isMain) {
   try {
     const args = process.argv.slice(2)

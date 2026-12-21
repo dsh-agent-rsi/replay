@@ -279,5 +279,24 @@ test('release-notes script validates tag parity, extracts exact section, and app
   assert.match(first.notes, /\*\*Full Changelog\*\*: https:\/\/github\.com\/dsh-agent-rsi\/replay\/commits\/v0\.1\.0/)
 })
 
+test('parseWin32Shim resolves npm global, local .bin, and pnpm batch shims cleanly', async () => {
+  const { resolve } = await import('node:path')
+  const { parseWin32Shim } = await import('./cli.mjs')
+
+  const localCmd = '/tools/node_modules/.bin/dsh.cmd'
+  const localContent = '"%_prog%"  "%dp0%\\..\\@deepseek-ai\\dsh\\lib\\bin.js" %*'
+  assert.equal(parseWin32Shim(localCmd, localContent), resolve('/tools/node_modules/@deepseek-ai/dsh/lib/bin.js'))
+
+  const globalCmd = '/node/dsh.cmd'
+  const globalContent = '"%_prog%"  "%dp0%\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js" %*'
+  assert.equal(parseWin32Shim(globalCmd, globalContent), resolve('/node/node_modules/@deepseek-ai/dsh/lib/bin.js'))
+
+  const pnpmContent = '"node" "%~dp0\\..\\@deepseek-ai\\dsh\\lib\\bin.js" %*'
+  assert.equal(parseWin32Shim(localCmd, pnpmContent), resolve('/tools/node_modules/@deepseek-ai/dsh/lib/bin.js'))
+
+  assert.equal(parseWin32Shim(localCmd, '@echo off\r\necho hello'), null)
+})
+
+
 
 

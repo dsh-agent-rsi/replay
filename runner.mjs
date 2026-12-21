@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { realpathSync } from 'node:fs'
 import { originalPrompt } from './selection.mjs'
+import { samePath } from './snapshots.mjs'
 
 function buildInput(history, at, rerun, variant) {
   if (variant?.prompt) {
@@ -40,7 +40,7 @@ export async function drive(ctx, { branch, maxSteps, variant = null }) {
   const { id, parent, at, cwd, boundary } = branch
   const child = await ctx.sessionData.open(id, { mode: 'read' })
   if (child.inheritedEventCount !== at + 1 || child.header.cwd !== cwd ||
-      realpathSync(cwd) !== realpathSync(process.cwd())) throw new Error('Wrong branch or workspace')
+      !samePath(cwd, process.cwd())) throw new Error('Wrong branch or workspace')
   const source = await ctx.sessionData.open(parent, { mode: 'read' })
   const history = await source.readEvents(0, source.persistedEventCount)
   if (history[at]?.type !== boundary) throw new Error('Source checkpoint changed')
