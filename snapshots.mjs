@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 // Never borrow a caller's Git index, overlay or repository.
 function git(cwd, args, input, index) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
-  return execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', ...args], {
+  return execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', '-c', 'core.longpaths=true', ...args], {
     cwd, input, windowsHide: true, maxBuffer: 64 * 1024 * 1024,
     encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...env, ...(index ? { GIT_INDEX_FILE: index } : {}), GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0',
@@ -47,7 +47,7 @@ export function defaultStore(root) {
 export function defaultOut(id) {
   const parent = join(dshHome(), 'replay-branches')
   mkdirSync(parent, { recursive: true })
-  const safe = String(id).replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'branch'
+  const safe = String(id).replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 16) || 'branch'
   return join(parent, `${safe}-${randomUUID().slice(0, 8)}`)
 }
 
@@ -185,7 +185,7 @@ export function compareWorkspaces(dirA, dirB, candidateFiles, maxPatchBytes = 32
     const existsA = existsSync(pathA)
     const existsB = existsSync(pathB)
     if (!existsA && !existsB) continue
-    const res = spawnSync('git', ['-c', 'core.autocrlf=false', 'diff', '--no-index', '--', existsA ? pathA : '/dev/null', existsB ? pathB : '/dev/null'], {
+    const res = spawnSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.longpaths=true', 'diff', '--no-index', '--', existsA ? pathA : '/dev/null', existsB ? pathB : '/dev/null'], {
       encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024,
       env: { ...env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' }
     })
