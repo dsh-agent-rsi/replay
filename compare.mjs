@@ -13,7 +13,11 @@ function allTouchedFiles(diff) {
 export function attachWorkspaceDiffs(arms, maxPatchBytes = 32768) {
   return arms.map(arm => ({
     ...arm,
-    workspaceDiff: workspaceDiff(arm.result.cwd, maxPatchBytes)
+    workspaceDiff: workspaceDiff(arm.result.cwd, {
+      baseRef: arm.result.snapshot?.tree || arm.result.snapshot?.commit || 'HEAD',
+      store: arm.result.store || null,
+      maxPatchBytes
+    })
   }))
 }
 
@@ -32,8 +36,7 @@ export function buildComparison(arms, { compareFs = compareWorkspaces, maxPatchB
     for (const field of USAGE_FIELDS) {
       usageDelta[field] = numericDelta(baseline.result.usage?.[field], arm.result.usage?.[field])
     }
-    const candidateFiles = [...new Set([...baseFiles, ...varFiles])]
-    const workspaceComparison = compareFs(baseline.result.cwd, arm.result.cwd, candidateFiles, maxPatchBytes)
+    const workspaceComparison = compareFs(baseline.result.cwd, arm.result.cwd, { maxPatchBytes })
     return {
       name: arm.name,
       sameStatus: baseline.result.status === arm.result.status,

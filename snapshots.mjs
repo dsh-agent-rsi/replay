@@ -1,19 +1,38 @@
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 // Never borrow a caller's Git index, overlay or repository.
-function git(cwd, args, input, index) {
+function git(cwd, args, input, index, extraEnv = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
-  return execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', '-c', 'core.longpaths=true', ...args], {
+  return execFileSync('git', [
+    '-c', 'core.autocrlf=false',
+    '-c', 'core.hooksPath=',
+    '-c', 'core.longpaths=true',
+    '-c', 'commit.gpgSign=false',
+    ...args
+  ], {
     cwd, input, windowsHide: true, maxBuffer: 64 * 1024 * 1024,
     encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...env, ...(index ? { GIT_INDEX_FILE: index } : {}), GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0',
-      GIT_AUTHOR_NAME: 'Replay', GIT_COMMITTER_NAME: 'Replay',
-      GIT_AUTHOR_EMAIL: 'replay@localhost', GIT_COMMITTER_EMAIL: 'replay@localhost' }
+    env: {
+      ...env,
+      ...extraEnv,
+      ...(index ? { GIT_INDEX_FILE: index } : {}),
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_AUTHOR_NAME: 'Replay',
+      GIT_COMMITTER_NAME: 'Replay',
+      GIT_AUTHOR_EMAIL: 'replay@localhost',
+      GIT_COMMITTER_EMAIL: 'replay@localhost'
+    }
   })
+}
+
+function formatAlternateObjects(objectsDir) {
+  const normalized = process.platform === 'win32' ? objectsDir.replaceAll('\\', '/') : objectsDir
+  return JSON.stringify(normalized)
 }
 
 export function realpath(p) {
@@ -79,6 +98,19 @@ function collectWorktreePaths(root) {
   return { trackedFiles, untrackedFiles }
 }
 
+function writeWorktreeTree(root) {
+  const { trackedFiles, untrackedFiles } = collectWorktreePaths(root)
+  const allFiles = [...trackedFiles, ...untrackedFiles]
+  const files = allFiles.length ? allFiles.join('\0') + '\0' : ''
+  const gitDir = resolve(root, git(root, ['rev-parse', '--git-dir']).trimEnd())
+  const index = join(gitDir, `replay-diff-${randomUUID()}.index`)
+  try {
+    git(root, ['read-tree', '--empty'], undefined, index)
+    if (files) git(root, ['update-index', '--add', '--remove', '-z', '--stdin'], files, index)
+    return git(root, ['write-tree'], undefined, index).trim()
+  } finally { rmSync(index, { force: true }) }
+}
+
 export function capture(store, header, event) {
   if (!['step/start', 'step/end'].includes(event.type)) throw new Error('Expected a step boundary')
   const cwd = realpath(header.cwd)
@@ -141,19 +173,18 @@ function truncatePatch(text, maxBytes) {
   return { patch: buf.subarray(0, end).toString('utf8'), patchTruncated: true }
 }
 
-export function workspaceDiff(dir, maxPatchBytes = 32768) {
+export function workspaceDiff(dir, { baseRef = 'HEAD', store = null, maxPatchBytes = 32768 } = {}) {
   const root = realpath(dir)
-  const { trackedFiles, untrackedFiles } = collectWorktreePaths(root)
-  const allFiles = [...trackedFiles, ...untrackedFiles]
-  const files = allFiles.length ? allFiles.join('\0') + '\0' : ''
-  const index = join(root, '.git', `replay-diff-${randomUUID()}.index`)
-  let tree
-  try {
-    git(root, ['read-tree', '--empty'], undefined, index)
-    if (files) git(root, ['update-index', '--add', '--remove', '-z', '--stdin'], files, index)
-    tree = git(root, ['write-tree'], undefined, index).trim()
-  } finally { rmSync(index, { force: true }) }
-  const statusRaw = git(root, ['diff', '--no-renames', '--name-status', '-z', 'HEAD', tree])
+  const tree = writeWorktreeTree(root)
+  const extraEnv = {}
+  if (store) {
+    const storeObjects = join(realpath(store), 'snapshots.git', 'objects')
+    if (existsSync(storeObjects)) {
+      extraEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = formatAlternateObjects(storeObjects)
+    }
+  }
+  const diffFlags = ['--no-ext-diff', '--no-color', '--no-renames']
+  const statusRaw = git(root, ['diff', ...diffFlags, '--name-status', '-z', baseRef, tree], undefined, undefined, extraEnv)
   const tokens = statusRaw.split('\0').filter(Boolean)
   const changedFiles = []
   const addedFiles = []
@@ -165,8 +196,8 @@ export function workspaceDiff(dir, maxPatchBytes = 32768) {
     else if (code === 'D') deletedFiles.push(file)
     else changedFiles.push(file)
   }
-  const stat = git(root, ['diff', '--stat', 'HEAD', tree]).trimEnd()
-  const rawPatch = git(root, ['diff', 'HEAD', tree])
+  const stat = git(root, ['diff', ...diffFlags, '--stat', baseRef, tree], undefined, undefined, extraEnv).trimEnd()
+  const rawPatch = git(root, ['diff', ...diffFlags, baseRef, tree], undefined, undefined, extraEnv)
   return {
     hasChanges: Boolean(changedFiles.length || addedFiles.length || deletedFiles.length),
     changedFiles, addedFiles, deletedFiles,
@@ -175,30 +206,28 @@ export function workspaceDiff(dir, maxPatchBytes = 32768) {
   }
 }
 
-export function compareWorkspaces(dirA, dirB, candidateFiles, maxPatchBytes = 32768) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
-  const filesDifferent = []
-  const patches = []
-  for (const rel of [...new Set(candidateFiles)].sort()) {
-    const pathA = join(dirA, rel)
-    const pathB = join(dirB, rel)
-    const existsA = existsSync(pathA)
-    const existsB = existsSync(pathB)
-    if (!existsA && !existsB) continue
-    const res = spawnSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.longpaths=true', 'diff', '--no-index', '--', existsA ? pathA : '/dev/null', existsB ? pathB : '/dev/null'], {
-      encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024,
-      env: { ...env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' }
-    })
-    if (res.status === 1) {
-      filesDifferent.push(rel)
-      patches.push(res.stdout)
-    } else if (res.status !== 0) {
-      throw new Error(res.stderr?.trim() || `git diff --no-index failed for ${rel}`)
+export function compareWorkspaces(dirA, dirB, { maxPatchBytes = 32768 } = {}) {
+  const rootA = realpath(dirA)
+  const rootB = realpath(dirB)
+  const treeA = writeWorktreeTree(rootA)
+  const treeB = writeWorktreeTree(rootB)
+  if (treeA === treeB) {
+    return {
+      sameWorkspace: true,
+      filesDifferent: [],
+      patch: '',
+      patchTruncated: false
     }
   }
+  const objectsB = resolve(rootB, git(rootB, ['rev-parse', '--git-path', 'objects']).trimEnd())
+  const extraEnv = { GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjects(objectsB) }
+  const diffFlags = ['--no-ext-diff', '--no-color', '--no-renames']
+  const namesRaw = git(rootA, ['diff', ...diffFlags, '--name-only', '-z', treeA, treeB], undefined, undefined, extraEnv)
+  const filesDifferent = namesRaw.split('\0').filter(Boolean).sort()
+  const rawPatch = git(rootA, ['diff', ...diffFlags, treeA, treeB], undefined, undefined, extraEnv)
   return {
     sameWorkspace: filesDifferent.length === 0,
     filesDifferent,
-    ...truncatePatch(patches.join(''), maxPatchBytes)
+    ...truncatePatch(rawPatch, maxPatchBytes)
   }
 }

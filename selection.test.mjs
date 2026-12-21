@@ -164,15 +164,25 @@ test('workspaceDiff, compareWorkspaces, and buildComparison compute exact file a
   const { workspaceDiff, compareWorkspaces } = await import('./snapshots.mjs')
   const { buildComparison } = await import('./compare.mjs')
 
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
+  const runGit = (cwd, args) => execFileSync('git', [
+    '-c', 'core.autocrlf=false',
+    '-c', 'core.hooksPath=',
+    '-c', 'commit.gpgSign=false',
+    '-c', 'user.name=T',
+    '-c', 'user.email=t@t',
+    ...args
+  ], { cwd, encoding: 'utf8', env: cleanEnv })
+
   const base = mkdtempSync(join(tmpdir(), 'dsh-replay-diff-unit-'))
   try {
     const initRepo = dir => {
-      execFileSync('git', ['init', '--quiet', dir])
+      runGit(base, ['init', '--quiet', dir])
       writeFileSync(join(dir, '.gitignore'), '*.ignored\n')
       writeFileSync(join(dir, 'a.txt'), 'hello\n')
       writeFileSync(join(dir, 'b.txt'), 'keep\n')
-      execFileSync('git', ['add', '.'], { cwd: dir })
-      execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], { cwd: dir })
+      runGit(dir, ['add', '.'])
+      runGit(dir, ['commit', '-qm', 'init'])
     }
     const dirA = join(base, 'a')
     const dirB = join(base, 'b')
@@ -240,6 +250,92 @@ test('workspaceDiff, compareWorkspaces, and buildComparison compute exact file a
   }
 })
 
+test('workspaceDiff and compareWorkspaces remain accurate after agents git commit or amend', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { capture, restore, compareWorkspaces } = await import('./snapshots.mjs')
+  const { attachWorkspaceDiffs, buildComparison } = await import('./compare.mjs')
+
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
+  const runGit = (cwd, args) => execFileSync('git', [
+    '-c', 'core.autocrlf=false',
+    '-c', 'core.hooksPath=',
+    '-c', 'commit.gpgSign=false',
+    '-c', 'user.name=T',
+    '-c', 'user.email=t@t',
+    ...args
+  ], { cwd, encoding: 'utf8', env: cleanEnv })
+
+  const base = mkdtempSync(join(tmpdir(), 'dsh-replay-commit-unit-'))
+  try {
+    const src = join(base, 'src')
+    const store = join(base, 'store')
+    mkdirSync(src)
+    runGit(src, ['init', '--quiet'])
+    writeFileSync(join(src, 'a.txt'), 'initial\n')
+    runGit(src, ['add', '.'])
+    runGit(src, ['commit', '-qm', 'init'])
+
+    const header = { id: 'sess-commit', createdAt: 1, cwd: src }
+    const event = { seq: 1, type: 'step/end', data: { turn: 1, step: 1 } }
+    const snap = capture(store, header, event)
+
+    const dirBase = join(base, 'arm-baseline')
+    const dirVar = join(base, 'arm-variant')
+    const dirUncommitted = join(base, 'arm-uncommitted')
+    restore(store, header, event, dirBase)
+    restore(store, header, event, dirVar)
+    restore(store, header, event, dirUncommitted)
+
+    // Baseline edits a.txt to "before" and commits
+    writeFileSync(join(dirBase, 'a.txt'), 'before\n')
+    runGit(dirBase, ['add', 'a.txt'])
+    runGit(dirBase, ['commit', '-qm', 'baseline commit'])
+
+    // Variant edits a.txt to "after", adds added.txt, amends HEAD and prunes local loose objects
+    writeFileSync(join(dirVar, 'a.txt'), 'after\n')
+    writeFileSync(join(dirVar, 'added.txt'), 'extra\n')
+    runGit(dirVar, ['add', '.'])
+    runGit(dirVar, ['commit', '--amend', '-qm', 'variant amended commit'])
+    runGit(dirVar, ['gc', '--prune=now', '--quiet'])
+
+    // Third arm matches baseline file contents without committing
+    writeFileSync(join(dirUncommitted, 'a.txt'), 'before\n')
+
+    const arms = attachWorkspaceDiffs([
+      { name: 'baseline', result: { cwd: dirBase, store, snapshot: snap, status: 'completed', finalText: 'ok', steps: 1, modelCalls: 1, toolCalls: 1, toolErrors: 0, durationMs: 50, usage: {} } },
+      { name: 'variant', result: { cwd: dirVar, store, snapshot: snap, status: 'completed', finalText: 'ok', steps: 1, modelCalls: 1, toolCalls: 1, toolErrors: 0, durationMs: 60, usage: {} } },
+      { name: 'uncommitted', result: { cwd: dirUncommitted, store, snapshot: snap, status: 'completed', finalText: 'ok', steps: 1, modelCalls: 1, toolCalls: 1, toolErrors: 0, durationMs: 55, usage: {} } }
+    ])
+
+    assert.equal(arms[0].workspaceDiff.hasChanges, true)
+    assert.deepEqual(arms[0].workspaceDiff.changedFiles, ['a.txt'])
+    assert.equal(arms[1].workspaceDiff.hasChanges, true)
+    assert.deepEqual(arms[1].workspaceDiff.changedFiles, ['a.txt'])
+    assert.deepEqual(arms[1].workspaceDiff.addedFiles, ['added.txt'])
+
+    const cmp = buildComparison(arms)
+    assert.equal(cmp.deltas[0].name, 'variant')
+    assert.equal(cmp.deltas[0].sameWorkspace, false)
+    assert.deepEqual(cmp.deltas[0].filesDifferent, ['a.txt', 'added.txt'])
+    assert.match(cmp.deltas[0].crossDiff, /-before/)
+    assert.match(cmp.deltas[0].crossDiff, /\+after/)
+
+    assert.equal(cmp.deltas[1].name, 'uncommitted')
+    assert.equal(cmp.deltas[1].sameWorkspace, true)
+    assert.deepEqual(cmp.deltas[1].filesDifferent, [])
+
+    // Direct compareWorkspaces works solely from final Git trees without candidateFiles or snapshot metadata
+    const direct = compareWorkspaces(dirBase, dirVar)
+    assert.equal(direct.sameWorkspace, false)
+    assert.deepEqual(direct.filesDifferent, ['a.txt', 'added.txt'])
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
 test('release-notes script validates tag parity, extracts exact section, and appends compare link', async () => {
   const { buildReleaseNotes, extractSection, validateTagVersion } = await import('./scripts/release-notes.mjs')
   const sample = [
@@ -279,9 +375,9 @@ test('release-notes script validates tag parity, extracts exact section, and app
   assert.match(first.notes, /\*\*Full Changelog\*\*: https:\/\/github\.com\/dsh-agent-rsi\/replay\/commits\/v0\.1\.0/)
 })
 
-test('parseWin32Shim resolves npm global, local .bin, and pnpm batch shims cleanly', async () => {
+test('parseWin32Shim and buildWin32CmdInvocation handle npm shims and spaced Desktop DSH wrappers', async () => {
   const { resolve } = await import('node:path')
-  const { parseWin32Shim } = await import('./cli.mjs')
+  const { parseWin32Shim, buildWin32CmdInvocation } = await import('./cli.mjs')
 
   const localCmd = '/tools/node_modules/.bin/dsh.cmd'
   const localContent = '"%_prog%"  "%dp0%\\..\\@deepseek-ai\\dsh\\lib\\bin.js" %*'
@@ -294,7 +390,27 @@ test('parseWin32Shim resolves npm global, local .bin, and pnpm batch shims clean
   const pnpmContent = '"node" "%~dp0\\..\\@deepseek-ai\\dsh\\lib\\bin.js" %*'
   assert.equal(parseWin32Shim(localCmd, pnpmContent), resolve('/tools/node_modules/@deepseek-ai/dsh/lib/bin.js'))
 
+  // Electron Desktop DSH .cmd wrapper must NOT be hijacked into plain node.exe
+  const electronContent = '@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"%~dp0\\..\\DeepSeek Harness.exe" "%~dp0\\..\\resources\\app\\cli.js" %*'
+  assert.equal(parseWin32Shim(localCmd, electronContent), null)
   assert.equal(parseWin32Shim(localCmd, '@echo off\r\necho hello'), null)
+
+  // Spaced path uses outer-quoted cmd.exe /d /s /c with windowsVerbatimArguments so /s preserves inner quotes
+  const desktopCmd = 'C:\\Users\\arcfi\\AppData\\Local\\Programs\\DeepSeek Harness\\dsh.cmd'
+  const inv = buildWin32CmdInvocation(desktopCmd, ['headless', '--patch', 'C:\\Users\\a b\\patch.yml', 'replay-kit'])
+  assert.equal(inv.windowsVerbatimArguments, true)
+  assert.deepEqual(inv.args.slice(0, 3), ['/d', '/s', '/c'])
+  assert.equal(
+    inv.args[3],
+    '""C:\\Users\\arcfi\\AppData\\Local\\Programs\\DeepSeek Harness\\dsh.cmd" "headless" "--patch" "C:\\Users\\a b\\patch.yml" "replay-kit""'
+  )
+
+  const pct = buildWin32CmdInvocation(desktopCmd, ['--patch', 'C:\\tmp\\100%ok\\p.yml'])
+  assert.equal(
+    pct.args[3],
+    '""C:\\Users\\arcfi\\AppData\\Local\\Programs\\DeepSeek Harness\\dsh.cmd" "--patch" "C:\\tmp\\100"^%"ok\\p.yml""'
+  )
+  assert.throws(() => buildWin32CmdInvocation(desktopCmd, ['bad"arg']), /Invalid Windows command argument/)
 })
 
 

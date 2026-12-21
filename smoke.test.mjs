@@ -20,7 +20,7 @@ function cleanEnv(extra = {}) {
 }
 
 function git(cwd, args) {
-  return execFileSync('git', ['-c', 'core.autocrlf=false', ...args], {
+  return execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', '-c', 'commit.gpgSign=false', ...args], {
     cwd, encoding: 'utf8', env: cleanEnv({
       GIT_AUTHOR_NAME: 'Test', GIT_COMMITTER_NAME: 'Test',
       GIT_AUTHOR_EMAIL: 'test@localhost', GIT_COMMITTER_EMAIL: 'test@localhost'
@@ -298,6 +298,31 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
       const errMsg = JSON.parse(bad.stdout).error.message
       assert.match(errMsg, expected)
       assert.equal(existsSync(join(sb.root, 'unused')), false)
+    }
+
+    // 7. Windows Desktop-style .cmd wrapper inside a spaced path (exercises cmd.exe /d /s /c fallback)
+    if (isWin) {
+      const whereOut = (spawnSync('where.exe', ['dsh'], { encoding: 'utf8', env: cleanEnv() }).stdout || '')
+        .split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+      const realDsh = whereOut.find(p => /\.(?:cmd|bat|exe)$/i.test(p))
+      assert.ok(realDsh, 'Expected real dsh executable on Windows PATH')
+      const spacedDir = join(sb.root, 'DeepSeek Harness')
+      mkdirSync(spacedDir, { recursive: true })
+      const wrapperCmd = join(spacedDir, 'dsh.cmd')
+      writeFileSync(join(spacedDir, 'dsh'), '#!/bin/sh\nexit 99\n')
+      writeFileSync(wrapperCmd, `@echo off\r\nsetlocal\r\ncall "${realDsh}" %*\r\nexit /b %ERRORLEVEL%\r\n`)
+
+      const spacedInspect = runCliJson(['inspect', '--id', recorded.id], {
+        cwd: sb.root, env: { ...env, DSH_BIN: wrapperCmd }
+      })
+      assert.equal(spacedInspect.id, recorded.id)
+
+      writeFileSync(join(sb.source, 'example.txt'), 'first\n')
+      const spacedRecord = runCliJson(['record', 'Check the first version'], {
+        cwd: sb.source, env: { ...env, DSH_BIN: join(spacedDir, 'dsh') }
+      })
+      assert.equal(spacedRecord.status, 'completed')
+      assert.equal(spacedRecord.finalText, 'observed first')
     }
   } finally {
     sb.cleanup()

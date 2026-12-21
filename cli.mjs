@@ -219,27 +219,55 @@ function buildPatch(action, entryConfig, account = false) {
 }
 
 export function parseWin32Shim(cmdPath, content) {
-  const match = content.match(/"(?:%dp0%|%~dp0|%basedir%)[\\/]([^"]+\.(?:[cm]?js))"/i)
+  const match = content.match(
+    /(?:"(?:%_prog%|(?:(?:%dp0%|%~dp0|%basedir%)[\\/])?node(?:\.exe)?)"|\bnode(?:\.exe)?)\s+"(?:%dp0%|%~dp0|%basedir%)[\\/]([^"]+\.(?:[cm]?js))"/i
+  )
   if (!match) return null
   const rel = match[1].replaceAll('\\', '/')
   return resolve(dirname(cmdPath), rel)
 }
 
-function resolveWin32Cmd(bin) {
-  const candidates = isAbsolute(bin) && existsSync(bin) ? [bin]
-    : (spawnSync('where.exe', [bin], { encoding: 'utf8', windowsHide: true }).stdout || '')
-      .split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+export function buildWin32CmdInvocation(cmdPath, args) {
+  const quote = value => {
+    const s = String(value)
+    if (/["\r\n\0]/.test(s)) throw new Error('Invalid Windows command argument')
+    return '"' + s.replace(/\\+$/, '$&$&').replaceAll('%', '"^%"') + '"'
+  }
+  const cmdLine = [cmdPath, ...args].map(quote).join(' ')
+  return {
+    command: process.env.ComSpec || 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${cmdLine}"`],
+    windowsVerbatimArguments: true
+  }
+}
+
+function resolveWin32Candidates(bin) {
+  if (isAbsolute(bin) || /[\\/]/.test(bin)) {
+    const full = resolve(bin)
+    if (/\.(?:exe|cmd|bat)$/i.test(full)) return existsSync(full) ? [full] : []
+    const withExts = ['.exe', '.cmd', '.bat'].map(ext => full + ext).filter(existsSync)
+    if (withExts.length) return withExts
+    return existsSync(full) ? [full] : []
+  }
+  return (spawnSync('where.exe', [bin], { encoding: 'utf8', windowsHide: true }).stdout || '')
+    .split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+}
+
+function resolveWin32Cmd(bin, args) {
+  const candidates = resolveWin32Candidates(bin)
   const found = candidates.find(p => /\.exe$/i.test(p))
     || candidates.find(p => /\.(?:cmd|bat)$/i.test(p))
     || candidates[0]
   if (!found) return null
-  if (/\.exe$/i.test(found)) return { command: found, prefix: [] }
+  if (/\.exe$/i.test(found)) return { command: found, args, windowsVerbatimArguments: false }
   if (/\.(?:cmd|bat)$/i.test(found)) {
     const target = parseWin32Shim(found, readFileSync(found, 'utf8'))
-    if (target && existsSync(target)) return { command: process.execPath, prefix: [target] }
-    return { command: process.env.ComSpec || 'cmd.exe', prefix: ['/d', '/s', '/c', found] }
+    if (target && existsSync(target)) {
+      return { command: process.execPath, args: [target, ...args], windowsVerbatimArguments: false }
+    }
+    return buildWin32CmdInvocation(found, args)
   }
-  return { command: found, prefix: [] }
+  return { command: found, args, windowsVerbatimArguments: false }
 }
 
 function spawnDsh(args, { cwd = process.cwd(), input } = {}) {
@@ -253,9 +281,12 @@ function spawnDsh(args, { cwd = process.cwd(), input } = {}) {
   }
   let child
   if (process.platform === 'win32') {
-    const resolved = resolveWin32Cmd(bin)
+    const resolved = resolveWin32Cmd(bin, args)
     child = resolved
-      ? spawnSync(resolved.command, [...resolved.prefix, ...args], opts)
+      ? spawnSync(resolved.command, resolved.args, {
+          ...opts,
+          ...(resolved.windowsVerbatimArguments && { windowsVerbatimArguments: true })
+        })
       : spawnSync(bin, args, opts)
   } else {
     child = spawnSync(bin, args, opts)
