@@ -1,6 +1,6 @@
 # Replay CLI · JSON v1
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+[简体中文](PROTOCOL.zh-CN.md) · [README](README.md)
 
 Pass one UTF-8 JSON object to `dsh-replay --json` (or `dsh-rsi-replay --json`) on stdin. The Node CLI writes one JSON object on stdout. Logs go to stderr. From a checkout, use this example with a real session ID.
 

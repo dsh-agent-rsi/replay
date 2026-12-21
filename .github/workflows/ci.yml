@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pnpm and DeepSeek Harness
+        shell: bash
+        run: |
+          npm install -g --no-audit --no-fund pnpm @deepseek-ai/dsh@0.3.0-rc.4
+          pnpm --version
+          dsh --version
+
+      - name: Run unit and DSH integration tests
+        shell: bash
+        run: npm run test:all

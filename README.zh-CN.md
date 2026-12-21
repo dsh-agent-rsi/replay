@@ -1,6 +1,6 @@
 # DSH Replay
 
-[English](README.md) · [JSON 协议](PROTOCOL.md) · [MIT 许可](LICENSE)
+[English](README.md) · [JSON 协议](PROTOCOL.zh-CN.md) · [MIT 许可](LICENSE)
 
 通过 Turn 或 Event 查看 DeepSeek Harness 的历史轨迹。录制时，插件将 DSH 事件与 Git 快照关联起来。重跑时，插件在新目录中创建独立分支，保留原会话、源文件和暂存区。
 
@@ -17,15 +17,15 @@
 全局安装一次即可直接使用 `dsh-replay`（及兼容命令 `dsh-rsi-replay`）：
 
 ```bash
-npm install -g github:dsh-agent-rsi/replay
+npm install -g @dsh-agent-rsi/replay
 dsh-replay --help
 ```
 
-也可以直接在源码目录运行：
+也可以从 GitHub 或源码目录运行：
 
 ```bash
-node cli.mjs --help
-# 或本地全局安装：npm install -g .
+npm install -g github:dsh-agent-rsi/replay
+# 或源码目录直接运行：node cli.mjs --help
 ```
 
 ### 可选：作为 DSH 插件安装（环境变量常驻录制）
@@ -33,7 +33,7 @@ node cli.mjs --help
 如果你希望在直接调用 `dsh headless` 时通过 `DSH_REPLAY_STORE` 开启录制：
 
 ```bash
-dsh plugin --profile headless add github:dsh-agent-rsi/replay
+dsh plugin --profile headless add @dsh-agent-rsi/replay
 ```
 
 包名为 `@dsh-agent-rsi/replay`。安装后默认不开启录制，只有显式设置绝对路径 `DSH_REPLAY_STORE` 时才会生效。
@@ -123,4 +123,4 @@ npm run test:smoke
 npm run test:all
 ```
 
-集成测试使用临时配置目录、真实 `dsh` 和 `git`、模拟模型流以及真实文件读写工具，覆盖变体注入、A/B 工作区差异对比、非忽略新建文件快照，以及独立 npm 安装（`dsh-replay`）与 `dsh plugin add` 两种安装链路。外部 Agent 可直接参考 [v1 JSON 协议](PROTOCOL.md)。
+集成测试使用临时配置目录、真实 `dsh` 和 `git`、模拟模型流以及真实文件读写工具，覆盖变体注入、A/B 工作区差异对比、非忽略新建文件快照，以及独立 npm 安装（`dsh-replay`）与 `dsh plugin add` 两种安装链路。外部 Agent 可直接参考 [v1 JSON 协议](PROTOCOL.zh-CN.md)。

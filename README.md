@@ -17,15 +17,15 @@ Works on Linux, macOS and Windows with DeepSeek Harness (`dsh` 0.3.0-rc.4), Git 
 Install once to put `dsh-replay` (and `dsh-rsi-replay`) directly on `PATH`:
 
 ```bash
-npm install -g github:dsh-agent-rsi/replay
+npm install -g @dsh-agent-rsi/replay
 dsh-replay --help
 ```
 
-Or run directly from a local checkout:
+Or install directly from GitHub / a local checkout:
 
 ```bash
-node cli.mjs --help
-# or link globally: npm install -g .
+npm install -g github:dsh-agent-rsi/replay
+# or from checkout: node cli.mjs --help
 ```
 
 ### Optional: install as a DSH plugin (ambient recording)
@@ -33,7 +33,7 @@ node cli.mjs --help
 If you also want ambient recording via `DSH_REPLAY_STORE` whenever you invoke `dsh headless` directly:
 
 ```bash
-dsh plugin --profile headless add github:dsh-agent-rsi/replay
+dsh plugin --profile headless add @dsh-agent-rsi/replay
 ```
 
 The package is `@dsh-agent-rsi/replay`. The installed recorder stays idle until `DSH_REPLAY_STORE` is set to an absolute path.
