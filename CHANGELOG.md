@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
+### Added
+- Adaptive light/dark SVG cover banners (`assets/banner-light.svg`, `assets/banner-dark.svg`) and status badges in `README.md` and `README.zh-CN.md`, bundled in the npm package.
+- Toolchain caching (`actions/cache@v6`) for `@deepseek-ai/dsh` and `pnpm` in `ci.yml` and `release.yml`, upgrading GitHub Actions to `v7`.
+
+### Fixed
+- Resolved Windows 8.3 short-path (`RUNNER~1`) and drive-case comparison mismatches by switching path canonicalization to `fs.realpathSync.native` and case-aware comparisons across CLI, plugin, runner, and snapshot helpers.
+- Resolved Windows `MAX_PATH` (260-char) ref lock failures during branch checkout by enabling Git `core.longpaths=true` and shortening default branch directory names under `$DSH_HOME/replay-branches/`.
+- Improved Windows `.cmd`/`.exe` shim resolution in `cli.mjs` to prefer `.exe`/`.cmd` over extensionless POSIX shims and resolve local `--prefix` `.bin` shims directly via Node.js.
+- Used `/dev/null` in `compareWorkspaces` for cross-platform `git diff --no-index` compatibility on Git for Windows.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added
