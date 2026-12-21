@@ -46,3 +46,48 @@ test('no reasoning, raw arguments or hidden content in the projection', () => {
   assert.equal(project(event, true).text, 'visible')
   assert.equal(project({ type: 'tool/call', data: { arguments: 'private' } }, true).arguments, undefined)
 })
+
+test('CLI parser supports positional record prompt, flags, and rejects conflicts', async () => {
+  const { parseArgs, validateInput } = await import('./cli.mjs')
+  const pos = validateInput(parseArgs(['record', 'Check README', '--account', '--approval-policy', 'never']))
+  assert.equal(pos.action, 'record')
+  assert.equal(pos.options.prompt, 'Check README')
+  assert.equal(pos.options.account, true)
+  assert.equal(pos.options.approvalPolicy, 'never')
+
+  const multiline = validateInput(parseArgs(['record', '--prompt', '- item 1\n- item 2']))
+  assert.equal(multiline.options.prompt, '- item 1\n- item 2')
+
+  const minimalRun = validateInput(parseArgs(['run', '--id', 'session-1', '--turn', '1']))
+  assert.equal(minimalRun.options.id, 'session-1')
+  assert.equal(minimalRun.options.turn, 1)
+  assert.equal(minimalRun.options.store, undefined)
+  assert.equal(minimalRun.options.out, undefined)
+
+  const dashed = validateInput(parseArgs(['record', '--', '- start with dash']))
+  assert.equal(dashed.options.prompt, '- start with dash')
+
+  assert.throws(() => parseArgs(['record', 'a', '--prompt', 'b']), /not both/)
+  assert.throws(() => parseArgs(['record', 'a', 'b']), /single argument/)
+  assert.throws(() => parseArgs(['inspect', '--', 'stray']), /Unexpected positional/)
+  assert.throws(() => parseArgs(['inspect', '--id']), /Missing value/)
+  assert.throws(() => validateInput({ action: 'record', prompt: 'hi', approvalPolicy: 'always' }), /approvalPolicy/)
+  assert.throws(() => validateInput({ action: 'record', prompt: '   ' }), /prompt/)
+})
+
+test('defaultStore is deterministic per repo and isolated under DSH_HOME', async () => {
+  const { defaultStore } = await import('./snapshots.mjs')
+  const prev = process.env.DSH_HOME
+  try {
+    process.env.DSH_HOME = '/tmp/fake-dsh-home'
+    const a = defaultStore('/tmp/repo-a')
+    const b = defaultStore('/tmp/repo-b')
+    assert.notEqual(a, b)
+    assert.equal(a, defaultStore('/tmp/repo-a'))
+    assert.ok(a.startsWith('/tmp/fake-dsh-home/replay-stores/'))
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+  }
+})
+

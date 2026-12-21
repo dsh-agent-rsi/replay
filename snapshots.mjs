@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 // Never borrow a caller's Git index, overlay or repository.
@@ -15,7 +16,29 @@ function git(cwd, args, input, index) {
   })
 }
 
-function outside(root, other) {
+export function dshHome() {
+  return resolve(process.env.DSH_HOME || join(homedir(), '.dsh'))
+}
+
+export function gitRoot(cwd) {
+  const dir = realpathSync(cwd)
+  return realpathSync(git(dir, ['rev-parse', '--show-toplevel']).trimEnd())
+}
+
+export function defaultStore(root) {
+  const canonical = existsSync(root) ? realpathSync(root) : resolve(root)
+  const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 16)
+  return join(dshHome(), 'replay-stores', hash)
+}
+
+export function defaultOut(id) {
+  const parent = join(dshHome(), 'replay-branches')
+  mkdirSync(parent, { recursive: true })
+  const safe = String(id).replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'branch'
+  return join(parent, `${safe}-${randomUUID().slice(0, 8)}`)
+}
+
+export function outside(root, other) {
   const rel = relative(root, other)
   if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep))
     throw new Error('Use a directory outside the source worktree')

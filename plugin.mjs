@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
 import { resolve, isAbsolute } from 'node:path'
-import { capture, hasSnapshot, restore } from './snapshots.mjs'
+import { capture, defaultOut, defaultStore, hasSnapshot, restore } from './snapshots.mjs'
 import { select, plan } from './selection.mjs'
 import { drive } from './runner.mjs'
 
@@ -22,6 +23,13 @@ export function project(e, showText = false) {
   return row
 }
 
+function resolveSessionStore(cfg, header, requireExplicitOrExisting = false) {
+  if (cfg.store) return cfg.store
+  if (!header.cwd) return null
+  const candidate = defaultStore(header.cwd)
+  return !requireExplicitOrExisting || existsSync(candidate) ? candidate : null
+}
+
 async function query(ctx, cfg) {
   await ctx.get('loader')?.await()
   if (cfg.action === 'drive') return drive(ctx, cfg)
@@ -35,33 +43,42 @@ async function query(ctx, cfg) {
     const range = replay ? select(events, cfg) : events.slice(0, (cfg.at ?? count - 1) + 1)
     const unit = cfg.turn == null ? 'event' : 'turn'
     const returned = unit === 'event' ? range.length : range.filter(e => e.type === 'turn/end').length
+    const store = resolveSessionStore(cfg, data.header, true)
     return {
       id: cfg.id, count, at: range.at(-1)?.seq ?? null,
+      ...(store && { store }),
       ...(replay && { mode: 'history', modelCalls: 0, from: range[0].seq, unit, returned,
         requested: cfg.count, partial: returned !== cfg.count, eventsRead: range.length }),
       events: range.map(e => {
         const row = project(e, cfg.text)
-        if (cfg.store && ['step/start','step/end'].includes(e.type))
-          row.hasSnapshot = hasSnapshot(cfg.store, data.header, e.seq)
+        if (store && ['step/start', 'step/end'].includes(e.type))
+          row.hasSnapshot = hasSnapshot(store, data.header, e.seq)
         return row
       })
     }
   }
-  if (!cfg.out || !cfg.store) throw new Error('Missing workspace paths')
+  const store = resolveSessionStore(cfg, data.header, false)
+  const out = cfg.out || defaultOut(cfg.id)
+  if (!out || !store) throw new Error('Missing workspace paths')
   if (cfg.action === 'run' && (data.header.origin === 'subagent' || data.header.delegationDepth > 0 || data.header.agentPreset))
     throw new Error('Only root headless sessions without a preset can run')
   const point = plan(events, cfg)
   const { at } = point
-  const snapshot = restore(cfg.store, data.header, events[at], cfg.out)
+  const snapshot = restore(store, data.header, events[at], out)
   const id = 'session-' + randomUUID()
-  const child = await data.fork(id, { at, meta: { cwd: cfg.out } })
+  const child = await data.fork(id, { at, meta: { cwd: out } })
   try {
     await child.flush()
   } finally { await child.close() }
   const check = await ctx.sessionData.open(id, { mode: 'read' })
-  if (check.inheritedEventCount !== at + 1 || check.header.cwd !== cfg.out) throw new Error('Child session mismatch')
-  return { id, parent: cfg.id, ...point, cwd: cfg.out, inherited: check.inheritedEventCount,
+  if (check.inheritedEventCount !== at + 1 || check.header.cwd !== out) throw new Error('Child session mismatch')
+  return { id, parent: cfg.id, ...point, cwd: out, store, inherited: check.inheritedEventCount,
     snapshot, modelCalls: 0, status: 'forked' }
+}
+
+function sameDir(a, b) {
+  const norm = p => (existsSync(p) ? realpathSync(p) : resolve(p))
+  return norm(a) === norm(b)
 }
 
 export function apply(ctx, cfg) {
@@ -74,7 +91,7 @@ export function apply(ctx, cfg) {
   if (cfg.action === 'recorder') {
     ctx.on('session/event', (session, event) => {
       if (!(event.type === 'step/end' || (event.type === 'step/start' && event.data.step === 1)) || !session.header.cwd ||
-          resolve(session.header.cwd) !== resolve(cfg.root) || session.header.delegationDepth > 0) return
+          !sameDir(session.header.cwd, cfg.root) || session.header.delegationDepth > 0) return
       try {
         const point = capture(cfg.store, session.header, event)
         console.error(JSON.stringify({ replay: 'captured', id: session.id, ...point }))

@@ -9,7 +9,7 @@ export function apply(ctx) {
 }
 async function seed(ctx) {
   if (resolve(process.cwd(), '../home') !== process.env.DSH_HOME ||
-      !process.cwd().includes('dsh-replay-test-')) throw new Error('Run via smoke.ps1')
+      !process.cwd().includes('dsh-replay-test-')) throw new Error('Run via smoke.test.mjs')
   const d = await ctx.sessionData.create('session-replay-test', { cwd: process.cwd() })
   const s = ctx.sessions.prepare(d, { mode: 'create' })
   const detach = ctx.sessions.enter(s)

@@ -1,4 +1,4 @@
-// Only used by smoke.ps1 in its disposable, offline DSH profile.
+// Only used by smoke.test.mjs in its disposable, offline DSH profile.
 export const name = 'replay-test-stream'
 export const inject = ['llm']
 export function apply(ctx) {
