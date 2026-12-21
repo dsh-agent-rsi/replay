@@ -1,26 +1,31 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { attachWorkspaceDiffs, buildComparison } from './compare.mjs'
 import { defaultStore, gitRoot, outside } from './snapshots.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 const pluginPath = fileURLToPath(new URL('./plugin.mjs', import.meta.url)).replaceAll('\\', '/')
 
+const variantFields = ['inject', 'prompt', 'system', 'provider', 'model', 'reasoningEffort', 'patch']
 const actions = {
   record: ['prompt', 'store', 'account', 'permissionMode', 'approvalPolicy'],
   recorder: ['store', 'out', 'account'],
   inspect: ['id', 'at', 'event', 'store', 'text'],
   replay: ['id', 'at', 'event', 'turn', 'count', 'store', 'text'],
   fork: ['id', 'at', 'event', 'turn', 'store', 'out'],
-  run: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'account']
+  run: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'account', ...variantFields],
+  compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'account', 'variants', 'name', ...variantFields]
 }
 
 const boolFields = new Set(['account', 'text'])
 const intFields = new Set(['count', 'turn', 'event', 'at', 'maxSteps'])
+const freeTextFields = new Set(['prompt', 'inject', 'system'])
+const armAllowedFields = new Set(['name', 'maxSteps', 'account', 'out', ...variantFields])
 
 const help = `dsh-replay (dsh-rsi-replay) ${pkg.version}
   record (<PROMPT> | --prompt TEXT) [--store DIR] [--account] [--permission-mode MODE] [--approval-policy ask|never]
@@ -29,11 +34,14 @@ const help = `dsh-replay (dsh-rsi-replay) ${pkg.version}
   replay --id ID (--turn N | --event N) [--count N] [--store DIR] [--text]
   fork --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR]
   run --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--account]
+      [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE]
+  compare --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--account]
+      (--variants FILE | [--name LABEL] [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE])
   --json    Read one request from stdin. See PROTOCOL.md.
   --version Print version.
 Store defaults to DSH_REPLAY_STORE or $DSH_HOME/replay-stores/<repo-hash>.
 Branch --out defaults to a fresh directory under $DSH_HOME/replay-branches/.
-Only record and run invoke a model and may execute real tools. Default count and max-steps are 1.`
+Only record, run and compare invoke a model and may execute real tools. Default count and max-steps are 1.`
 
 export function parseArgs(args) {
   if (args.length === 1 && args[0] === '--json') {
@@ -77,6 +85,68 @@ export function parseArgs(args) {
   return input
 }
 
+function validateField(field, value) {
+  if (boolFields.has(field)) {
+    if (typeof value !== 'boolean') throw new Error('Invalid flag ' + field)
+    return value
+  }
+  if (intFields.has(field)) {
+    if (!['number', 'string'].includes(typeof value) || !/^\d+$/.test(String(value)) ||
+        Number(value) > 2147483647 || (Number(value) < 1 && !['at', 'event'].includes(field)))
+      throw new Error('Invalid number for ' + field)
+    return Number(value)
+  }
+  if (freeTextFields.has(field)) {
+    if (typeof value !== 'string' || !value.trim() || value.includes('\0'))
+      throw new Error('Invalid value for ' + field)
+    return value
+  }
+  if (field === 'approvalPolicy') {
+    if (value !== 'ask' && value !== 'never') throw new Error('Invalid value for approvalPolicy')
+    return value
+  }
+  if (typeof value !== 'string' || !value.trim() || value.startsWith('-') || /[\r\n\0]/.test(value))
+    throw new Error('Invalid value for ' + field)
+  return value
+}
+
+function extractVariant(obj) {
+  const variant = {}
+  for (const field of variantFields) {
+    if (obj[field] !== undefined) variant[field] = obj[field]
+  }
+  if (variant.prompt && variant.inject)
+    throw new Error('Specify either prompt or inject, not both')
+  return Object.keys(variant).length ? variant : null
+}
+
+function normalizeArmList(rawList) {
+  if (!Array.isArray(rawList) || rawList.length < 2 || rawList.length > 10)
+    throw new Error('variants must be an array of 2 to 10 arm definitions')
+  const seen = new Set()
+  return rawList.map((entry, idx) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+      throw new Error(`Invalid variant definition at index ${idx}`)
+    const clean = {}
+    for (const [field, value] of Object.entries(entry)) {
+      if (!armAllowedFields.has(field)) throw new Error('Unsupported variant option ' + field)
+      clean[field] = validateField(field, value)
+    }
+    const name = clean.name || (idx === 0 ? 'baseline' : `variant-${idx}`)
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name))
+      throw new Error('Variant name must start with a letter or digit and only contain letters, digits, ., _, and -')
+    if (seen.has(name)) throw new Error('Duplicate variant name ' + name)
+    seen.add(name)
+    return {
+      name,
+      variant: extractVariant(clean),
+      ...(clean.maxSteps !== undefined && { maxSteps: clean.maxSteps }),
+      ...(clean.account !== undefined && { account: clean.account }),
+      ...(clean.out !== undefined && { out: clean.out })
+    }
+  })
+}
+
 export function validateInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       typeof input.action !== 'string' || !Object.hasOwn(actions, input.action))
@@ -89,39 +159,49 @@ export function validateInput(input) {
     if (!Object.hasOwn(options, key)) throw new Error('Missing option ' + key)
   }
   const cuts = ['at', 'event', 'turn'].filter(key => Object.hasOwn(options, key))
-  if (cuts.length > 1 || (!cuts.length && ['run', 'fork', 'replay'].includes(action)))
+  if (cuts.length > 1 || (!cuts.length && ['run', 'fork', 'replay', 'compare'].includes(action)))
     throw new Error('Specify exactly one turn or event')
 
   const clean = {}
   for (const [field, value] of Object.entries(options)) {
     if (!actions[action].includes(field)) throw new Error('Unsupported option ' + field)
-    if (boolFields.has(field)) {
-      if (typeof value !== 'boolean') throw new Error('Invalid flag ' + field)
-      clean[field] = value
+    if (field === 'variants') {
+      if (Array.isArray(value)) {
+        clean.variants = normalizeArmList(value)
+      } else if (typeof value === 'string' && value.trim() && !value.startsWith('-') && !/[\r\n\0]/.test(value)) {
+        clean.variantsFile = value
+      } else {
+        throw new Error('Invalid value for variants')
+      }
       continue
     }
-    if (intFields.has(field)) {
-      if (!['number', 'string'].includes(typeof value) || !/^\d+$/.test(String(value)) ||
-          Number(value) > 2147483647 || (Number(value) < 1 && !['at', 'event'].includes(field)))
-        throw new Error('Invalid number for ' + field)
-      clean[field] = Number(value)
-      continue
-    }
-    if (field === 'prompt') {
-      if (typeof value !== 'string' || !value.trim() || value.includes('\0'))
-        throw new Error('Invalid value for prompt')
-      clean.prompt = value
-      continue
-    }
-    if (field === 'approvalPolicy') {
-      if (value !== 'ask' && value !== 'never') throw new Error('Invalid value for approvalPolicy')
-      clean.approvalPolicy = value
-      continue
-    }
-    if (typeof value !== 'string' || !value.trim() || value.startsWith('-') || /[\r\n\0]/.test(value))
-      throw new Error('Invalid value for ' + field)
-    clean[field] = value
+    clean[field] = validateField(field, value)
   }
+
+  if (action === 'run') {
+    const variant = extractVariant(clean)
+    if (variant) clean.variant = variant
+  }
+
+  if (action === 'compare') {
+    const hasInlineVariant = variantFields.some(f => clean[f] !== undefined)
+    if (clean.variants || clean.variantsFile) {
+      if (hasInlineVariant || clean.name !== undefined)
+        throw new Error('Cannot combine variants list with inline variant flags')
+    } else {
+      const variant = extractVariant(clean)
+      if (!variant) throw new Error('Specify at least one variant option or pass --variants')
+      const label = clean.name || 'variant'
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(label))
+        throw new Error('Variant name must start with a letter or digit and only contain letters, digits, ., _, and -')
+      if (label === 'baseline') throw new Error('Treatment variant name cannot be baseline')
+      clean.variants = [
+        { name: 'baseline', variant: null },
+        { name: label, variant }
+      ]
+    }
+  }
+
   return { action, options: clean }
 }
 
@@ -202,6 +282,13 @@ function resolveRepoRoot(cwd = process.cwd()) {
   return root
 }
 
+function resolveVariantPatch(variant) {
+  if (!variant?.patch) return null
+  const resolved = resolve(variant.patch)
+  if (!existsSync(resolved)) throw new Error('Variant patch file not found: ' + resolved)
+  return resolved
+}
+
 function withTempPatch(patch, fn) {
   const tmp = join(tmpdir(), `replay-kit-${randomUUID()}.yml`)
   try {
@@ -212,9 +299,12 @@ function withTempPatch(patch, fn) {
   }
 }
 
-function runDshAction(action, patch, { cwd } = {}) {
+function runDshAction(action, patch, { cwd, extraPatches = [] } = {}) {
   return withTempPatch(patch, tmp => {
-    const child = spawnDsh(['headless', '--patch', tmp, 'replay-kit'], { cwd })
+    const args = ['headless']
+    for (const extra of extraPatches) args.push('--patch', extra)
+    args.push('--patch', tmp, 'replay-kit')
+    const child = spawnDsh(args, { cwd })
     if (child.stderr) process.stderr.write(child.stderr)
     if (child.status !== 0)
       throw new Error(extractStderrError(child.stderr) || `DSH exited with ${child.status}`)
@@ -292,6 +382,94 @@ function runRecord(options) {
   })
 }
 
+function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account, variant }) {
+  const extraPatch = resolveVariantPatch(variant)
+  const resolvedVariant = variant ? { ...variant, ...(extraPatch && { patch: extraPatch }) } : null
+
+  const forkConfig = {
+    action: 'run',
+    text: false,
+    id,
+    ...(at != null && { at }),
+    ...(turn != null && { turn }),
+    ...(store && { store }),
+    ...(explicitOut && { out: explicitOut }),
+    ...(resolvedVariant?.prompt && { prompt: resolvedVariant.prompt })
+  }
+  const forkPatch = buildPatch('run', forkConfig, Boolean(account))
+  const branch = runDshAction('run', forkPatch)
+  if (branch.status !== 'forked' || (explicitOut && branch.cwd !== explicitOut))
+    throw new Error('Unexpected fork result')
+
+  const drivePatch = buildPatch('drive', {
+    action: 'drive',
+    branch,
+    maxSteps: maxSteps ?? 1,
+    ...(resolvedVariant && { variant: resolvedVariant })
+  }, Boolean(account))
+  return runDshAction('run', drivePatch, {
+    cwd: branch.cwd,
+    extraPatches: extraPatch ? [extraPatch] : []
+  })
+}
+
+function runCompare(options) {
+  let armsSpec = options.variants
+  if (options.variantsFile) {
+    const filePath = resolve(options.variantsFile)
+    let raw
+    try { raw = JSON.parse(readFileSync(filePath, 'utf8')) }
+    catch { throw new Error('Failed to parse variants JSON file: ' + filePath) }
+    armsSpec = normalizeArmList(Array.isArray(raw) ? raw : raw?.variants)
+  }
+
+  // Validate all variant patch files up front before spending any model credits.
+  for (const arm of armsSpec) resolveVariantPatch(arm.variant)
+
+  const store = options.store ? resolve(options.store) : resolveEnvStore()
+  const at = options.at ?? options.event
+  const outRoot = options.out ? resolve(options.out) : null
+  if (outRoot) mkdirSync(outRoot)
+
+  const executed = []
+  for (const arm of armsSpec) {
+    const armOut = arm.out ? resolve(arm.out) : (outRoot ? join(outRoot, arm.name) : null)
+    const result = executeBranchRun({
+      id: options.id,
+      at,
+      turn: options.turn,
+      store,
+      explicitOut: armOut,
+      maxSteps: arm.maxSteps ?? options.maxSteps ?? 1,
+      account: arm.account ?? options.account ?? false,
+      variant: arm.variant
+    })
+    executed.push({ name: arm.name, variant: arm.variant, result })
+  }
+
+  const arms = attachWorkspaceDiffs(executed)
+  const comparison = buildComparison(arms)
+  const first = arms[0].result
+  return {
+    schemaVersion: 1,
+    action: 'compare',
+    parent: options.id,
+    at: first.at,
+    boundary: first.boundary,
+    turn: first.turn,
+    step: first.step,
+    store: first.store,
+    ...(outRoot && { out: outRoot }),
+    arms: arms.map(a => ({
+      name: a.name,
+      variant: a.variant,
+      ...a.result,
+      workspaceDiff: a.workspaceDiff
+    })),
+    comparison
+  }
+}
+
 export function invoke(rawInput) {
   const { action, options } = validateInput(rawInput)
 
@@ -306,26 +484,35 @@ export function invoke(rawInput) {
     return { schemaVersion: 1, action: 'recorder', patch: target, store, root }
   }
 
+  if (action === 'compare') return runCompare(options)
+
+  const store = options.store ? resolve(options.store) : resolveEnvStore()
+  const at = options.at ?? options.event
+  const explicitOut = options.out ? resolve(options.out) : null
+
+  if (action === 'run') {
+    return executeBranchRun({
+      id: options.id,
+      at,
+      turn: options.turn,
+      store,
+      explicitOut,
+      maxSteps: options.maxSteps ?? 1,
+      account: Boolean(options.account),
+      variant: options.variant ?? null
+    })
+  }
+
   const config = { action, text: Boolean(options.text) }
   if (action === 'replay') config.count = options.count ?? 1
   if (options.id != null) config.id = options.id
-  const at = options.at ?? options.event
   if (at != null) config.at = at
   if (options.turn != null) config.turn = options.turn
-  const store = options.store ? resolve(options.store) : resolveEnvStore()
   if (store) config.store = store
-  const explicitOut = options.out ? resolve(options.out) : null
   if (explicitOut) config.out = explicitOut
 
   const patch = buildPatch(action, config, Boolean(options.account))
-  if (action !== 'run') return runDshAction(action, patch)
-
-  const branch = runDshAction('run', patch)
-  if (branch.status !== 'forked' || (explicitOut && branch.cwd !== explicitOut))
-    throw new Error('Unexpected fork result')
-
-  const drivePatch = buildPatch('drive', { action: 'drive', branch, maxSteps: options.maxSteps ?? 1 }, Boolean(options.account))
-  return runDshAction('run', drivePatch, { cwd: branch.cwd })
+  return runDshAction(action, patch)
 }
 
 const isMain = Boolean(process.argv[1] && existsSync(process.argv[1]) &&

@@ -27,7 +27,7 @@ export function plan(events, cfg) {
   const { turn, step } = point.data
   if (cfg.action === 'run' && point.type === 'step/start') {
     if (step !== 1) throw new Error('For later steps use the preceding step/end')
-    originalPrompt(events, point.seq)
+    if (!cfg.prompt) originalPrompt(events, point.seq)
   }
   return { at: point.seq, turn, step, boundary: point.type }
 }

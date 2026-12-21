@@ -50,9 +50,11 @@ function makeSandbox() {
   mkdirSync(join(home, 'profiles', 'headless'), { recursive: true })
   mkdirSync(source, { recursive: true })
   git(source, ['init', '--quiet'])
+  writeFileSync(join(source, '.gitignore'), '*.ignored\n')
   writeFileSync(join(source, 'example.txt'), 'staged\n')
-  git(source, ['add', '--', 'example.txt'])
+  git(source, ['add', '--', '.gitignore', 'example.txt'])
   writeFileSync(join(source, 'private.tmp'), 'untracked\n')
+  writeFileSync(join(source, 'secret.ignored'), 'ignored\n')
   return {
     root, home, source,
     installOfflineStream() {
@@ -129,8 +131,9 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     const step1End = recorded.checkpoints.find(c => c.type === 'step/end' && c.step === 1)
     assert.ok(step1End, 'Expected step/end checkpoint for step 1')
 
-    // Mutate workspace and run inspect + run from OUTSIDE the source repo without --store or --out
+    // Mutate workspace (including deleting untracked private.tmp) and run from OUTSIDE the source repo
     writeFileSync(join(sb.source, 'example.txt'), 'second\n')
+    rmSync(join(sb.source, 'private.tmp'))
 
     const inspected = runCliJson(['inspect', '--id', recorded.id], { cwd: sb.root, env })
     assert.equal(inspected.store, recorded.store)
@@ -150,7 +153,81 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     assert.equal(autoTurn.modelCalls, 2)
     assert.notEqual(autoTurn.cwd, autoAfter.cwd)
 
-    // 3. Explicit store/out parity tests on seeded session
+    // 3. P1 Variant injection end-to-end: inject, prompt replacement (reading restored untracked file!), system, model+effort
+    const injected = runCliJson([
+      'run', '--id', recorded.id, '--event', String(step1End.seq),
+      '--inject', 'Format in UPPERCASE'
+    ], { cwd: sb.root, env })
+    assert.equal(injected.status, 'completed')
+    assert.equal(injected.replay, 'injected_prompt')
+    assert.equal(injected.finalText, 'OBSERVED FIRST')
+    assert.deepEqual(injected.variant, { inject: 'Format in UPPERCASE' })
+
+    const replaced = runCliJson([
+      'run', '--id', recorded.id, '--turn', '1', '--max-steps', '2',
+      '--prompt', 'Check private file'
+    ], { cwd: sb.root, env })
+    assert.equal(replaced.status, 'completed')
+    assert.equal(replaced.replay, 'replaced_prompt')
+    assert.equal(replaced.finalText, 'observed untracked')
+
+    const sysAndModel = runCliJson([
+      'run', '--id', recorded.id, '--event', String(step1End.seq),
+      '--system', 'PREFIX_TAG: always tag output',
+      '--model', 'fixture-v2',
+      '--reasoning-effort', 'high'
+    ], { cwd: sb.root, env })
+    assert.equal(sysAndModel.status, 'completed')
+    assert.equal(sysAndModel.finalText, '[TAG] observed first (model:fixture-v2) (effort:high)')
+    assert.equal(sysAndModel.model.model, 'fixture-v2')
+    assert.equal(sysAndModel.model.reasoningEffort, 'high')
+
+    // 4. Controlled A/B comparison: 2-arm CLI shortcut + multi-arm with real file writes
+    const cmp2 = runCliJson([
+      'compare', '--id', recorded.id, '--event', String(step1End.seq),
+      '--name', 'upper', '--inject', 'UPPERCASE'
+    ], { cwd: sb.root, env })
+    assert.equal(cmp2.schemaVersion, 1)
+    assert.equal(cmp2.action, 'compare')
+    assert.equal(cmp2.arms.length, 2)
+    assert.equal(cmp2.arms[0].name, 'baseline')
+    assert.equal(cmp2.arms[0].finalText, 'observed first')
+    assert.equal(cmp2.arms[1].name, 'upper')
+    assert.equal(cmp2.arms[1].finalText, 'OBSERVED FIRST')
+    assert.equal(cmp2.comparison.baseline, 'baseline')
+    assert.equal(cmp2.comparison.deltas[0].sameStatus, true)
+    assert.equal(cmp2.comparison.deltas[0].sameFinalText, false)
+    assert.equal(cmp2.comparison.deltas[0].sameWorkspace, true)
+
+    const cmpMultiOut = join(sb.root, 'compare-multi')
+    const cmpMulti = runCliJson(['--json'], {
+      cwd: sb.root, env,
+      input: JSON.stringify({
+        action: 'compare',
+        id: recorded.id,
+        event: step1End.seq,
+        out: cmpMultiOut,
+        maxSteps: 2,
+        variants: [
+          { name: 'baseline' },
+          { name: 'writer', inject: 'WRITE_VARIANT_NOTE' },
+          { name: 'tagged', system: 'PREFIX_TAG: tag' }
+        ]
+      })
+    })
+    assert.equal(cmpMulti.arms.length, 3)
+    assert.equal(cmpMulti.arms[1].finalText, 'wrote variant note')
+    assert.deepEqual(cmpMulti.arms[1].workspaceDiff.addedFiles, ['variant-note.txt'])
+    assert.equal(cmpMulti.arms[2].finalText, '[TAG] observed first')
+    assert.equal(cmpMulti.comparison.deltas[0].name, 'writer')
+    assert.equal(cmpMulti.comparison.deltas[0].sameWorkspace, false)
+    assert.deepEqual(cmpMulti.comparison.deltas[0].changedFilesOnlyInVariant, ['variant-note.txt'])
+    assert.deepEqual(cmpMulti.comparison.deltas[0].filesDifferent, ['variant-note.txt'])
+    assert.match(cmpMulti.comparison.deltas[0].crossDiff, /written by variant/)
+    assert.equal(cmpMulti.comparison.deltas[1].name, 'tagged')
+    assert.equal(cmpMulti.comparison.deltas[1].sameWorkspace, true)
+
+    // 5. Explicit store/out parity tests on seeded session (including untracked non-ignored vs gitignored!)
     const run = runCliJson(['run', '--id', id, '--at', '3', '--store', store, '--out', join(sb.root, 'run'), '--max-steps', '2'], { cwd: sb.source, env })
     assert.equal(run.finalText, 'observed first')
     assert.equal(run.toolErrors, 0)
@@ -182,8 +259,10 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     const child = runCliJson(['fork', '--id', id, '--at', '3', '--store', store, '--out', out], { cwd: sb.source, env })
     assert.equal(child.inherited, 4)
     assert.equal(child.snapshot.untracked, 1)
+    assert.equal(child.snapshot.scope, 'worktree-non-ignored')
     assert.equal(readFileSync(join(out, 'example.txt'), 'utf8').trim(), 'first')
-    assert.equal(existsSync(join(out, 'private.tmp')), false)
+    assert.equal(readFileSync(join(out, 'private.tmp'), 'utf8').trim(), 'untracked')
+    assert.equal(existsSync(join(out, 'secret.ignored')), false)
     assert.equal(readFileSync(join(sb.source, 'example.txt'), 'utf8').trim(), 'second')
     assert.equal(git(sb.source, ['show', ':example.txt']).trim(), 'staged')
 
@@ -191,7 +270,7 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     assert.equal(forked.events[2].text, undefined)
     assert.equal(forked.events[4].type, 'session/end-seed')
 
-    // 4. Explicit rejection cases
+    // 6. Explicit rejection cases
     for (const { at, s, target, expected } of [
       { at: 3, s: store, target: out, expected: /EEXIST/ },
       { at: 3, s: join(sb.root, 'missing'), target: join(sb.root, 'unused'), expected: /No Git snapshot/ },

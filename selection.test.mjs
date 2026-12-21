@@ -91,3 +91,151 @@ test('defaultStore is deterministic per repo and isolated under DSH_HOME', async
   }
 })
 
+test('run and compare validate variant injection flags and multi-arm specs', async () => {
+  const { parseArgs, validateInput } = await import('./cli.mjs')
+
+  const runVar = validateInput(parseArgs([
+    'run', '--id', 's-1', '--event', '3',
+    '--inject', 'Check edge cases',
+    '--system', 'Be concise',
+    '--provider', 'deepseek',
+    '--model', 'deepseek-reasoner',
+    '--reasoning-effort', 'high'
+  ]))
+  assert.deepEqual(runVar.options.variant, {
+    inject: 'Check edge cases',
+    system: 'Be concise',
+    provider: 'deepseek',
+    model: 'deepseek-reasoner',
+    reasoningEffort: 'high'
+  })
+
+  const cmp2 = validateInput(parseArgs([
+    'compare', '--id', 's-1', '--turn', '1', '--name', 'concise', '--system', 'Keep short'
+  ]))
+  assert.equal(cmp2.options.variants.length, 2)
+  assert.equal(cmp2.options.variants[0].name, 'baseline')
+  assert.equal(cmp2.options.variants[0].variant, null)
+  assert.equal(cmp2.options.variants[1].name, 'concise')
+  assert.deepEqual(cmp2.options.variants[1].variant, { system: 'Keep short' })
+
+  const cmpMulti = validateInput({
+    action: 'compare',
+    id: 's-1',
+    event: 3,
+    variants: [
+      { name: 'base' },
+      { name: 'hint-a', inject: 'try A' },
+      { name: 'hint-b', prompt: 'try B', maxSteps: 2 }
+    ]
+  })
+  assert.equal(cmpMulti.options.variants.length, 3)
+  assert.equal(cmpMulti.options.variants[2].maxSteps, 2)
+
+  // Conflicts and invalid specs
+  assert.throws(() => validateInput({ action: 'run', id: 's-1', turn: 1, prompt: 'a', inject: 'b' }), /not both/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1 }), /at least one variant/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, name: 'baseline', inject: 'x' }), /cannot be baseline/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a' }] }), /2 to 10/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'dup' }, { name: 'dup' }] }), /Duplicate variant/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: '../bad' }, { name: 'ok' }] }), /Variant name/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: '..' }, { name: 'ok' }] }), /Variant name/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a' }, { name: 'b' }], inject: 'x' }), /Cannot combine/)
+
+  // plan() allows prompt replacement on a turn without plain-text original user message
+  const nonTextTurn = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'step/start', data: { turn: 1, step: 1 } },
+    { seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'image' }] } },
+    { seq: 3, type: 'step/end', data: { turn: 1, step: 1 } },
+    { seq: 4, type: 'turn/end', data: { turn: 1 } }
+  ]
+  assert.throws(() => plan(nonTextTurn, { action: 'run', turn: 1 }), /text-only/)
+  assert.equal(plan(nonTextTurn, { action: 'run', turn: 1, prompt: 'override' }).at, 1)
+})
+
+test('workspaceDiff, compareWorkspaces, and buildComparison compute exact file and metric deltas', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdtempSync, writeFileSync, unlinkSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { workspaceDiff, compareWorkspaces } = await import('./snapshots.mjs')
+  const { buildComparison } = await import('./compare.mjs')
+
+  const base = mkdtempSync(join(tmpdir(), 'dsh-replay-diff-unit-'))
+  try {
+    const initRepo = dir => {
+      execFileSync('git', ['init', '--quiet', dir])
+      writeFileSync(join(dir, '.gitignore'), '*.ignored\n')
+      writeFileSync(join(dir, 'a.txt'), 'hello\n')
+      writeFileSync(join(dir, 'b.txt'), 'keep\n')
+      execFileSync('git', ['add', '.'], { cwd: dir })
+      execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], { cwd: dir })
+    }
+    const dirA = join(base, 'a')
+    const dirB = join(base, 'b')
+    const dirC = join(base, 'c')
+    initRepo(dirA)
+    initRepo(dirB)
+    initRepo(dirC)
+
+    // Arm A (baseline): edits a.txt and leaves an ignored file
+    writeFileSync(join(dirA, 'a.txt'), 'hello baseline\n')
+    writeFileSync(join(dirA, 'skip.ignored'), 'secret\n')
+    // Arm B (variant-1): same edit to a.txt, adds untracked c.txt, deletes b.txt
+    writeFileSync(join(dirB, 'a.txt'), 'hello baseline\n')
+    writeFileSync(join(dirB, 'c.txt'), 'new untracked file\n')
+    unlinkSync(join(dirB, 'b.txt'))
+    // Arm C (variant-2): identical workspace to baseline
+    writeFileSync(join(dirC, 'a.txt'), 'hello baseline\n')
+
+    const diffA = workspaceDiff(dirA)
+    const diffB = workspaceDiff(dirB)
+    const diffC = workspaceDiff(dirC)
+    assert.deepEqual(diffA.changedFiles, ['a.txt'])
+    assert.deepEqual(diffA.addedFiles, [])
+    assert.deepEqual(diffB.changedFiles, ['a.txt'])
+    assert.deepEqual(diffB.addedFiles, ['c.txt'])
+    assert.deepEqual(diffB.deletedFiles, ['b.txt'])
+
+    const cmp = buildComparison([
+      {
+        name: 'baseline',
+        result: { cwd: dirA, status: 'completed', finalText: 'base', steps: 1, modelCalls: 1, toolCalls: 0, toolErrors: 0, durationMs: 100, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: null } },
+        workspaceDiff: diffA
+      },
+      {
+        name: 'variant-1',
+        result: { cwd: dirB, status: 'completed', finalText: 'var1', steps: 2, modelCalls: 2, toolCalls: 1, toolErrors: 0, durationMs: 160, usage: { inputTokens: 25, outputTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 4 } },
+        workspaceDiff: diffB
+      },
+      {
+        name: 'variant-2',
+        result: { cwd: dirC, status: 'completed', finalText: 'base', steps: 1, modelCalls: 1, toolCalls: 0, toolErrors: 0, durationMs: 90, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: null } },
+        workspaceDiff: diffC
+      }
+    ], { compareFs: compareWorkspaces })
+
+    assert.equal(cmp.baseline, 'baseline')
+    assert.equal(cmp.deltas.length, 2)
+    assert.equal(cmp.deltas[0].name, 'variant-1')
+    assert.equal(cmp.deltas[0].sameFinalText, false)
+    assert.equal(cmp.deltas[0].sameWorkspace, false)
+    assert.equal(cmp.deltas[0].stepsDelta, 1)
+    assert.equal(cmp.deltas[0].usageDelta.inputTokens, 15)
+    assert.equal(cmp.deltas[0].usageDelta.reasoningTokens, null)
+    assert.deepEqual(cmp.deltas[0].changedFilesInBoth, ['a.txt'])
+    assert.deepEqual(cmp.deltas[0].changedFilesOnlyInVariant, ['b.txt', 'c.txt'])
+    assert.deepEqual(cmp.deltas[0].filesDifferent, ['b.txt', 'c.txt'])
+    assert.match(cmp.deltas[0].crossDiff, /new untracked file/)
+
+    assert.equal(cmp.deltas[1].name, 'variant-2')
+    assert.equal(cmp.deltas[1].sameFinalText, true)
+    assert.equal(cmp.deltas[1].sameWorkspace, true)
+    assert.deepEqual(cmp.deltas[1].filesDifferent, [])
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+

@@ -1,0 +1,61 @@
+import { compareWorkspaces, workspaceDiff } from './snapshots.mjs'
+
+const USAGE_FIELDS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens']
+
+function numericDelta(baseVal, varVal) {
+  return Number.isFinite(baseVal) && Number.isFinite(varVal) ? varVal - baseVal : null
+}
+
+function allTouchedFiles(diff) {
+  return [...diff.changedFiles, ...diff.addedFiles, ...diff.deletedFiles]
+}
+
+export function attachWorkspaceDiffs(arms, maxPatchBytes = 32768) {
+  return arms.map(arm => ({
+    ...arm,
+    workspaceDiff: workspaceDiff(arm.result.cwd, maxPatchBytes)
+  }))
+}
+
+export function buildComparison(arms, { compareFs = compareWorkspaces, maxPatchBytes = 32768 } = {}) {
+  if (!Array.isArray(arms) || arms.length < 2)
+    throw new Error('Comparison requires at least 2 arms')
+  const [baseline, ...treatments] = arms
+  const baseFiles = new Set(allTouchedFiles(baseline.workspaceDiff))
+
+  const deltas = treatments.map(arm => {
+    const varFiles = new Set(allTouchedFiles(arm.workspaceDiff))
+    const changedFilesOnlyInBaseline = [...baseFiles].filter(f => !varFiles.has(f)).sort()
+    const changedFilesOnlyInVariant = [...varFiles].filter(f => !baseFiles.has(f)).sort()
+    const changedFilesInBoth = [...baseFiles].filter(f => varFiles.has(f)).sort()
+    const usageDelta = {}
+    for (const field of USAGE_FIELDS) {
+      usageDelta[field] = numericDelta(baseline.result.usage?.[field], arm.result.usage?.[field])
+    }
+    const candidateFiles = [...new Set([...baseFiles, ...varFiles])]
+    const workspaceComparison = compareFs(baseline.result.cwd, arm.result.cwd, candidateFiles, maxPatchBytes)
+    return {
+      name: arm.name,
+      sameStatus: baseline.result.status === arm.result.status,
+      sameFinalText: baseline.result.finalText === arm.result.finalText,
+      sameWorkspace: workspaceComparison.sameWorkspace,
+      stepsDelta: numericDelta(baseline.result.steps, arm.result.steps),
+      modelCallsDelta: numericDelta(baseline.result.modelCalls, arm.result.modelCalls),
+      toolCallsDelta: numericDelta(baseline.result.toolCalls, arm.result.toolCalls),
+      toolErrorsDelta: numericDelta(baseline.result.toolErrors, arm.result.toolErrors),
+      durationMsDelta: numericDelta(baseline.result.durationMs, arm.result.durationMs),
+      usageDelta,
+      changedFilesOnlyInBaseline,
+      changedFilesOnlyInVariant,
+      changedFilesInBoth,
+      filesDifferent: workspaceComparison.filesDifferent,
+      crossDiff: workspaceComparison.patch,
+      crossDiffTruncated: workspaceComparison.patchTruncated
+    }
+  })
+
+  return {
+    baseline: baseline.name,
+    deltas
+  }
+}

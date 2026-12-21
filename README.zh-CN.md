@@ -74,6 +74,26 @@ dsh-replay run --id "$ID" --event "$CUT" --max-steps 1
 dsh-replay run --id "$ID" --turn 1 --max-steps 3
 ```
 
+## 变体注入与受控 A/B 对比
+
+可在任意切点注入 prompt 提示、替换用户输入、附加 Agent 级 system prompt 片段、覆盖模型/推理强度或叠加自定义 Cordis `--patch`：
+
+```bash
+# 在 step/end 注入纠偏提示（在 step/start 时则追加到原用户输入末尾）
+dsh-replay run --id "$ID" --event "$CUT" --inject "回答前先检查边界条件。"
+
+# 替换提示词，或附加 system 约束与模型覆盖
+dsh-replay run --id "$ID" --turn 1 --max-steps 3 --system "回答控制在 3 行以内。" --model deepseek-reasoner
+
+# 从同一切点一键跑 baseline vs variant 受控 A/B 对比
+dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "简洁回答。"
+
+# 或通过 JSON 文件 / --json stdin 跑 2–10 组命名变体
+dsh-replay compare --id "$ID" --event "$CUT" --variants variants.json --max-steps 3
+```
+
+`compare` 会为每组变体创建独立的工作区与子会话，输出各组相对切点的 `workspaceDiff`，并汇总 `comparison.deltas`（状态/文本一致性、步数/工具/Token/耗时差值、改动文件集合以及组间工作区 `crossDiff`）。
+
 | 操作 | 结果 |
 | --- | --- |
 | `record` | 一键以录制模式运行 `dsh headless`，返回会话 ID 与快照列表 |
@@ -81,17 +101,18 @@ dsh-replay run --id "$ID" --turn 1 --max-steps 3
 | `inspect` | 读取从开头到指定事件的前缀，可附带快照标记 |
 | `replay` | 定量读取历史事件或轮次，不调用模型 |
 | `fork` | 恢复 Git 工作区，保存子会话，不调用模型 |
-| `run --turn` | 从该轮第一步开始时的快照，重新提交原始用户文本 |
-| `run --event` | 首步开始位置会重跑该轮，步骤结束位置会从该步之后执行 |
+| `run --turn` | 从该轮第一步开始时的快照，重新提交（或注入/替换）用户输入 |
+| `run --event` | 首步开始位置会重跑该轮，步骤结束位置会从该步之后继续（或注入提示） |
+| `compare` | 从同一切点运行基线与多个变体臂，并计算指标与工作区差异 |
 
 `--max-steps` 默认是 1，限制主 Agent 的执行步数。单步可以包含多次模型重试和多个工具调用，子 Agent 另计。务必检查 `status`、`toolErrors` 和 `finalText`。即使一轮已完成，也需要独立验证任务是否成功。
 
 ## 复现边界
 
 - DSH 会在分叉时结束原先未完成的轮次。分支执行是在**给定历史条件下开启新一轮**，无法完整复原运行时内存，也不能直接推断端到端性能。在最后一步之后分叉可能额外生成一次回答。
-- 沿用录制时的 `DSH_HOME`。分支执行支持无预设的 headless 主会话。按轮重跑仅支持单条纯文本用户输入，不会自动提交后续轮次的用户消息。缺失快照、非法切点会明确报错。
-- 独立的 Git 裸库保存已跟踪路径的工作区内容，包括未暂存修改。每个快照都是独立提交。Git 属性和过滤器可能改变检出内容。快照不含原始 Git 历史、暂存状态、未跟踪文件、被忽略的依赖、后台进程和数据库。遇到子模块、索引内符号链接和合并冲突会拒绝录制。
-- 请在没有并发写入的小型仓库中使用。快照会同步扫描已跟踪文件，需按源码的敏感级别保管。恢复途中失败可能留下新目录或子会话。执行分支前请检查外部副作用。
+- 沿用录制时的 `DSH_HOME`。分支执行支持无预设的 headless 主会话。未使用 `--prompt` 覆盖时，按轮重跑仅支持单条纯文本用户输入，不会自动提交后续轮次的用户消息。缺失快照、非法切点会明确报错。
+- 独立的 Git 裸库保存已跟踪路径及未被 `.gitignore` 忽略的新建（untracked）文件，包括未暂存修改。每个快照都是独立提交。Git 属性和过滤器可能改变检出内容。快照不含原始 Git 历史、暂存状态、被忽略的依赖/产物、后台进程和数据库。遇到子模块、符号链接和合并冲突会拒绝录制。
+- 请在没有并发写入的小型仓库中使用。快照会同步扫描工作区路径，需按源码的敏感级别保管。恢复途中失败可能留下新目录或子会话。执行分支前请检查外部副作用。
 
 ## 从源码测试
 
@@ -102,4 +123,4 @@ npm run test:smoke
 npm run test:all
 ```
 
-集成测试使用临时配置目录、真实 `dsh` 和 `git`、模拟模型流以及真实文件读取工具，并同时验证独立 npm 安装（`dsh-replay`）与 `dsh plugin add` 两种安装链路。外部 Agent 可直接参考 [v1 JSON 协议](PROTOCOL.md)。
+集成测试使用临时配置目录、真实 `dsh` 和 `git`、模拟模型流以及真实文件读写工具，覆盖变体注入、A/B 工作区差异对比、非忽略新建文件快照，以及独立 npm 安装（`dsh-replay`）与 `dsh plugin add` 两种安装链路。外部 Agent 可直接参考 [v1 JSON 协议](PROTOCOL.md)。

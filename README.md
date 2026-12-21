@@ -74,6 +74,26 @@ dsh-replay run --id "$ID" --event "$CUT" --max-steps 1
 dsh-replay run --id "$ID" --turn 1 --max-steps 3
 ```
 
+## Variant injection & controlled A/B testing
+
+Inject controlled prompt, system instruction, model, reasoning-effort, or Cordis patch overrides at any checkpoint:
+
+```bash
+# Inject a steering hint at a step/end (or append to the original prompt at step/start)
+dsh-replay run --id "$ID" --event "$CUT" --inject "Check edge cases before answering."
+
+# Replace the prompt at a checkpoint, or add an agent-scoped system section / model override
+dsh-replay run --id "$ID" --turn 1 --max-steps 3 --system "Keep answers under 3 lines." --model deepseek-reasoner
+
+# Run a controlled baseline-vs-variant A/B test from the exact same checkpoint
+dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "Answer concisely."
+
+# Or run 2–10 named arms from a JSON spec (or stdin via --json)
+dsh-replay compare --id "$ID" --event "$CUT" --variants variants.json --max-steps 3
+```
+
+`compare` runs every arm in its own isolated checkout and child session, attaches each arm's `workspaceDiff` against the checkpoint, and reports structured `comparison.deltas` (status/text equality, step/tool/token/latency deltas, changed file overlap, and cross-worktree unified `crossDiff`).
+
 | Action | Result |
 | --- | --- |
 | `record` | Run `dsh headless` with checkpoint recording enabled and return session ID and checkpoints |
@@ -81,17 +101,18 @@ dsh-replay run --id "$ID" --turn 1 --max-steps 3
 | `inspect` | Event prefix through the inclusive endpoint, with snapshot indicators |
 | `replay` | A window of recorded events or turns. No model calls |
 | `fork` | Git checkout and persisted child session. No model calls |
-| `run --turn` | Start from the first step checkpoint and resubmit the original text input |
-| `run --event` | At a first-step start, rerun the turn. At a step end, continue after that step |
+| `run --turn` | Start from the first step checkpoint and resubmit (or inject/replace) the user input |
+| `run --event` | At a first-step start, rerun the turn. At a step end, continue (or inject) after that step |
+| `compare` | Run baseline + variant arms from the same checkpoint and compute metric and workspace diffs |
 
 `--max-steps` defaults to 1. A step can include retries and several tools. This limit applies to the root agent only. Check `status`, `toolErrors` and `finalText` before using a result. A completed model turn alone does not establish task success.
 
 ## Reproducibility limits
 
 - DSH closes open turns when forking. A branch runs a **new turn conditioned on recorded history**. It does not reproduce the in-memory runtime or measure end-to-end performance. Branching after a final answer may elicit an extra response.
-- Use the same `DSH_HOME`. Live runs support headless root sessions without a preset. Turn replay requires one plain-text user message. The plugin does not submit later recorded user messages. Missing snapshots and unsupported boundaries fail explicitly.
-- A private bare Git repository captures working copies of tracked paths, including unstaged edits. Each snapshot is a standalone commit. Filters and Git attributes can affect checkout. Source history, staging state, untracked files, ignored dependencies, processes and databases are outside the snapshot. Submodules, indexed symlinks and merge conflicts are rejected.
-- Use small repositories without concurrent writers. Snapshots scan tracked paths synchronously. Protect the store like source code. A failure after checkout can leave a new directory or session. Review side effects before running a branch.
+- Use the same `DSH_HOME`. Live runs support headless root sessions without a preset. Turn replay without `--prompt` requires one plain-text user message. The plugin does not submit later recorded user messages. Missing snapshots and unsupported boundaries fail explicitly.
+- A private bare Git repository captures working copies of tracked paths and non-ignored untracked files (respecting `.gitignore`), including unstaged edits. Each snapshot is a standalone commit. Filters and Git attributes can affect checkout. Source history, staging state, gitignored files/dependencies, processes and databases are outside the snapshot. Submodules, symlinks and merge conflicts are rejected.
+- Use small repositories without concurrent writers. Snapshots scan worktree paths synchronously. Protect the store like source code. A failure after checkout can leave a new directory or session. Review side effects before running a branch.
 
 ## Test from source
 
@@ -102,4 +123,4 @@ npm run test:smoke
 npm run test:all
 ```
 
-The smoke test runs real `dsh` and `git` with a synthetic model stream and the real file reader in disposable profiles, and verifies both standalone `npm install` (`dsh-replay`) and `dsh plugin add` tarball installation. For agent integration, see the [v1 contract](PROTOCOL.md).
+The smoke test runs real `dsh` and `git` with a synthetic model stream and the real file reader/writer in disposable profiles, and verifies variant injection, A/B workspace diffs, non-ignored untracked snapshots, standalone `npm install` (`dsh-replay`), and `dsh plugin add` tarball installation. For agent integration, see the [v1 contract](PROTOCOL.md).
