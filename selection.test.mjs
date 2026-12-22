@@ -158,8 +158,10 @@ test('run and compare validate variant injection flags and multi-arm specs', asy
   assert.throws(() => validateInput({ action: 'run', id: 's-1', turn: 1, prompt: 'a', inject: 'b' }), /not both/)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1 }), /at least one variant/)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, repeats: 1 }), /at least one variant/)
-  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, repeats: 11 }), /1 and 10/)
-  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a' }, { name: 'b' }], repeats: 6 }), /between 2 and 10/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, repeats: 21 }), /1 and 20/)
+  assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a' }, { name: 'b' }, { name: 'c' }], repeats: 17 }), /between 2 and 50/)
+  const ab20 = validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a' }, { name: 'b' }], repeats: 20 })
+  assert.equal(ab20.options.variants.length, 40)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a', out: '/tmp/x' }], repeats: 2 }), /per-arm out/)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, name: 'baseline', inject: 'x' }), /cannot be baseline/)
   assert.throws(() => validateInput({ action: 'compare', id: 's-1', turn: 1, variants: [{ name: 'a' }] }), /1 to 10|2 to 10/)
@@ -454,6 +456,50 @@ test('parseWin32Shim and buildWin32CmdInvocation handle npm shims and spaced Des
   )
   assert.throws(() => buildWin32CmdInvocation(desktopCmd, ['bad"arg']), /Invalid Windows command argument/)
 })
+
+test('compare --repeats interleaves execution by repeat while preserving grouped output order', async () => {
+  const { basename, join } = await import('node:path')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { invoke } = await import('./cli.mjs')
+
+  const base = mkdtempSync(join(tmpdir(), 'dsh-replay-interleave-'))
+  try {
+    const outRoot = join(base, 'cmp')
+    const execOrder = []
+    let seq = 0
+    const res = invoke({
+      action: 'compare', id: 's-1', turn: 1, name: 'concise', inject: 'short', repeats: 3, out: outRoot
+    }, {
+      executeBranch(args) {
+        execOrder.push(basename(args.explicitOut))
+        return {
+          schemaVersion: 1, action: 'run', id: `child-${++seq}`, parent: args.id,
+          cwd: args.explicitOut, store: '/tmp/store', at: 1, boundary: 'step/start', turn: 1, step: 1,
+          status: 'completed', finalText: args.variant?.inject ?? 'base',
+          steps: 1, modelCalls: 1, toolCalls: 0, toolErrors: 0, durationMs: 10, usage: {},
+          timing: { forkMs: 1, runMs: 2, totalMs: 3 }
+        }
+      },
+      attachDiffs: arms => arms.map(a => ({ ...a, workspaceDiff: { hasChanges: false, changedFiles: [], addedFiles: [], deletedFiles: [], stat: '', patch: '', patchTruncated: false } })),
+      buildCmp: arms => ({ baseline: arms[0].name, deltas: [] })
+    })
+
+    assert.deepEqual(execOrder, ['baseline-1', 'concise-1', 'baseline-2', 'concise-2', 'baseline-3', 'concise-3'])
+    assert.deepEqual(res.arms.map(a => [a.name, a.group, a.repeat]), [
+      ['baseline-1', 'baseline', 1],
+      ['baseline-2', 'baseline', 2],
+      ['baseline-3', 'baseline', 3],
+      ['concise-1', 'concise', 1],
+      ['concise-2', 'concise', 2],
+      ['concise-3', 'concise', 3]
+    ])
+    assert.equal(res.repeats, 3)
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
 
 
 

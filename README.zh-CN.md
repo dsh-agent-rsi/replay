@@ -115,7 +115,7 @@ dsh-replay compare --id "$ID" --event "$CUT" --repeats 2
 dsh-replay compare --id "$ID" --event "$CUT" --variants variants.json --max-steps 3
 ```
 
-`compare` 会为每组变体创建独立的工作区与子会话，输出各组相对不可变快照的 `workspaceDiff`，并汇总 `comparison.deltas`（`--repeats > 1` 时附带分组 `comparison.stability`）、各阶段耗时 `timing` 以及 `notRestored` 恢复边界声明。
+`compare` 会为每组变体创建独立的工作区与子会话（`--repeats > 1` 时按 repeat 交替执行，上限 20 次重复 / 50 个总臂），输出各组相对不可变快照的 `workspaceDiff`，并汇总 `comparison.deltas`（`--repeats > 1` 时附带分组 `comparison.stability`）、各阶段耗时 `timing` 以及 `notRestored` 恢复边界声明。
 
 | 操作 | 结果 |
 | --- | --- |

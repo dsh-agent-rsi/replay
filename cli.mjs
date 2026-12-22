@@ -11,6 +11,8 @@ import { defaultStore, gitRoot, NOT_RESTORED, outside, realpath, samePath } from
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 const pluginPath = fileURLToPath(new URL('./plugin.mjs', import.meta.url)).replaceAll('\\', '/')
 
+const MAX_REPEATS = 20
+const MAX_EXPANDED_ARMS = 50
 const variantFields = ['inject', 'prompt', 'system', 'provider', 'model', 'reasoningEffort', 'patch']
 const actions = {
   record: ['prompt', 'store', 'account', 'permissionMode', 'approvalPolicy'],
@@ -149,8 +151,8 @@ function normalizeArmList(rawList, { minArms = 2 } = {}) {
 
 function expandRepeatedArms(armsSpec, repeats = 1) {
   if (repeats === 1) return armsSpec
-  if (armsSpec.length * repeats < 2 || armsSpec.length * repeats > 10)
-    throw new Error('Total comparison arms (variants * repeats) must be between 2 and 10')
+  if (armsSpec.length * repeats < 2 || armsSpec.length * repeats > MAX_EXPANDED_ARMS)
+    throw new Error(`Total comparison arms (variants * repeats) must be between 2 and ${MAX_EXPANDED_ARMS}`)
   const expanded = []
   for (const arm of armsSpec) {
     if (arm.out) throw new Error('Cannot combine per-arm out with repeats > 1')
@@ -159,6 +161,13 @@ function expandRepeatedArms(armsSpec, repeats = 1) {
     }
   }
   return expanded
+}
+
+function buildExecutionOrder(armsSpec) {
+  return armsSpec
+    .map((arm, idx) => ({ idx, repeat: arm.repeat ?? 1 }))
+    .sort((a, b) => a.repeat - b.repeat || a.idx - b.idx)
+    .map(entry => entry.idx)
 }
 
 export function validateInput(input) {
@@ -200,7 +209,7 @@ export function validateInput(input) {
 
   if (action === 'compare') {
     const repeats = clean.repeats ?? 1
-    if (repeats > 10) throw new Error('repeats must be between 1 and 10')
+    if (repeats > MAX_REPEATS) throw new Error(`repeats must be between 1 and ${MAX_REPEATS}`)
     if (rawVariants) clean.variants = normalizeArmList(rawVariants, { minArms: repeats >= 2 ? 1 : 2 })
 
     const hasInlineVariant = variantFields.some(f => clean[f] !== undefined)
@@ -505,7 +514,11 @@ function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account,
   }
 }
 
-function runCompare(options) {
+function runCompare(options, {
+  executeBranch = executeBranchRun,
+  attachDiffs = attachWorkspaceDiffs,
+  buildCmp = buildComparison
+} = {}) {
   const started = Date.now()
   const repeats = options.repeats ?? 1
   let armsSpec = options.variants
@@ -526,10 +539,11 @@ function runCompare(options) {
   const outRoot = options.out ? resolve(options.out) : null
   if (outRoot) mkdirSync(outRoot)
 
-  const executed = []
-  for (const arm of armsSpec) {
+  const executed = new Array(armsSpec.length)
+  for (const idx of buildExecutionOrder(armsSpec)) {
+    const arm = armsSpec[idx]
     const armOut = arm.out ? resolve(arm.out) : (outRoot ? join(outRoot, arm.name) : null)
-    const result = executeBranchRun({
+    const result = executeBranch({
       id: options.id,
       at,
       turn: options.turn,
@@ -539,17 +553,17 @@ function runCompare(options) {
       account: arm.account ?? options.account ?? false,
       variant: arm.variant
     })
-    executed.push({
+    executed[idx] = {
       name: arm.name,
       ...(arm.group && { group: arm.group, repeat: arm.repeat }),
       variant: arm.variant,
       result
-    })
+    }
   }
 
   const diffStart = Date.now()
-  const arms = attachWorkspaceDiffs(executed)
-  const comparison = buildComparison(arms)
+  const arms = attachDiffs(executed)
+  const comparison = buildCmp(arms)
   const finished = Date.now()
   const diffMs = finished - diffStart
   const forkMs = arms.reduce((sum, a) => sum + (a.result.timing?.forkMs ?? 0), 0)
@@ -583,7 +597,7 @@ function runCompare(options) {
   }
 }
 
-export function invoke(rawInput) {
+export function invoke(rawInput, deps = {}) {
   const { action, options } = validateInput(rawInput)
 
   if (action === 'record') return runRecord(options)
@@ -597,7 +611,7 @@ export function invoke(rawInput) {
     return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'recorder', patch: target, store, root }
   }
 
-  if (action === 'compare') return runCompare(options)
+  if (action === 'compare') return runCompare(options, deps)
 
   const store = options.store ? resolve(options.store) : resolveEnvStore()
   const at = options.at ?? options.event

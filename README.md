@@ -115,7 +115,7 @@ dsh-replay compare --id "$ID" --event "$CUT" --repeats 2
 dsh-replay compare --id "$ID" --event "$CUT" --variants variants.json --max-steps 3
 ```
 
-`compare` runs every arm in its own isolated checkout and child session, attaches each arm's `workspaceDiff` against the immutable snapshot, and reports structured `comparison.deltas` (plus per-group `comparison.stability` when `--repeats > 1`), timing breakdowns, and `notRestored` fidelity boundaries.
+`compare` runs every arm in its own isolated checkout and child session (interleaving arms per repeat when `--repeats > 1`, up to 20 repeats / 50 total arms), attaches each arm's `workspaceDiff` against the immutable snapshot, and reports structured `comparison.deltas` (plus per-group `comparison.stability` when `--repeats > 1`), timing breakdowns, and `notRestored` fidelity boundaries.
 
 | Action | Result |
 | --- | --- |
