@@ -1012,6 +1012,396 @@ test('originalPrompt and plan support allowAgentMessage only when explicitly ena
   )
 })
 
+test('analyzeToolWrites classifies read-only, structured, opaque, and unknown tool calls fail-closed', async () => {
+  const { analyzeToolWrites, normalizeWorkspacePath } = await import('./tree.mjs')
+  const { resolve } = await import('node:path')
+  const cwd = resolve('/tmp/repo-root')
+
+  // normalizeWorkspacePath
+  assert.equal(normalizeWorkspacePath('./src/a.js', cwd), 'src/a.js')
+  assert.equal(normalizeWorkspacePath(`${cwd}/src/b.js`, cwd), 'src/b.js')
+  assert.equal(normalizeWorkspacePath('../outside.js', cwd), null)
+  assert.equal(normalizeWorkspacePath('/etc/passwd', cwd), null)
+  assert.equal(normalizeWorkspacePath('a\0b', cwd), null)
+  assert.equal(normalizeWorkspacePath('src\\sub\\c.js', null), 'src/sub/c.js')
+  assert.equal(normalizeWorkspacePath('/abs/file.js', null), null)
+  assert.equal(normalizeWorkspacePath('C:\\win\\file.js', null), null)
+  assert.equal(normalizeWorkspacePath('../escape.js', null), null)
+
+  // Missing / non-array events -> unknown
+  assert.deepEqual(analyzeToolWrites(null, { cwd }), { writeActivity: 'unknown', touchedPaths: [], opaqueTools: [] })
+
+  // Read-only tools + str_replace_editor view
+  assert.deepEqual(analyzeToolWrites([
+    { type: 'tool/call', data: { name: 'read', arguments: JSON.stringify({ file_path: 'a.txt' }) } },
+    { type: 'tool/call', data: { name: 'grep', arguments: '{}' } },
+    { type: 'tool/call', data: { name: 'str_replace_editor', arguments: JSON.stringify({ command: 'view', path: 'a.txt' }) } }
+  ], { cwd }), { writeActivity: 'read_only', touchedPaths: [], opaqueTools: [] })
+
+  // Structured writes: write, edit, str_replace_editor, apply_patch (with hunk decoy ignored)
+  const patchText = [
+    '*** Begin Patch',
+    '*** Add File: src/new.js',
+    '+*** Add File: src/decoy.js',
+    '+console.log(1)',
+    '*** Update File: src/old.js',
+    '*** Move to: src/moved.js',
+    '@@ -1 +1 @@',
+    '-*** Delete File: src/decoy2.js',
+    '+const x = 2',
+    '*** Delete File: src/gone.js',
+    '*** End Patch'
+  ].join('\n')
+  assert.deepEqual(analyzeToolWrites([
+    { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: 'a.txt', content: 'hi' }) } },
+    { type: 'tool/call', data: { name: 'edit', arguments: { file_path: `${cwd}/src/b.js`, old_string: '1', new_string: '2' } } },
+    { type: 'tool/call', data: { name: 'str_replace_editor', arguments: JSON.stringify({ command: 'str_replace', path: 'c.md' }) } },
+    { type: 'tool/call', data: { name: 'apply_patch', arguments: JSON.stringify({ input: patchText }) } }
+  ], { cwd }), {
+    writeActivity: 'structured',
+    touchedPaths: ['a.txt', 'c.md', 'src/b.js', 'src/gone.js', 'src/moved.js', 'src/new.js', 'src/old.js'],
+    opaqueTools: []
+  })
+
+  // Fail-closed cases: bash, unknown MCP tool, ptc-dispatch, malformed JSON, 0-header patch, path escape
+  const failCases = [
+    [[{ type: 'tool/call', data: { name: 'bash', arguments: '{"command":"ls"}' } }], ['bash']],
+    [[{ type: 'tool/call', data: { name: 'custom_mcp_write', arguments: '{}' } }], ['custom_mcp_write']],
+    [[{ type: 'tool/ptc-dispatch', data: {} }], ['tool/ptc-dispatch']],
+    [[{ type: 'tool/call', data: { name: 'write', arguments: '{bad json' } }], ['write']],
+    [[{ type: 'tool/call', data: { name: 'apply_patch', arguments: '{"input":"*** Begin Patch\\n*** End Patch"}' } }], ['apply_patch']],
+    [[{ type: 'tool/call', data: { name: 'write', arguments: '{"file_path":"../outside.txt"}' } }], ['write']],
+    [[{ type: 'tool/call', data: { name: 'edit', arguments: '{"file_path":"/etc/hosts"}' } }], ['edit']],
+    [[{ type: 'tool/call', data: { name: 'str_replace_editor', arguments: '{"command":"create","path":"../escape.txt"}' } }], ['str_replace_editor']]
+  ]
+  for (const [events, expectedOpaque] of failCases) {
+    const res = analyzeToolWrites(events, { cwd })
+    assert.equal(res.writeActivity, 'opaque')
+    assert.deepEqual(res.opaqueTools, expectedOpaque)
+  }
+})
+
+test('resolveWorkspaceAttribution handles read-only, disjoint, overlapping, opaque, missing-log, and reactivation windows', async () => {
+  const { resolveWorkspaceAttribution, buildRunTreeArtifacts, nullUsage } = await import('./tree.mjs')
+  const t1 = '1'.repeat(40)
+  const t2 = '2'.repeat(40)
+  const emptySummary = { steps: 1, modelCalls: 1, attemptsWithoutMessage: 0, toolCalls: 1, toolErrors: 0, usage: nullUsage() }
+  const makeRec = (id, opts) => ({
+    id,
+    parentId: 'root',
+    depth: 1,
+    hasLog: true,
+    local: true,
+    status: 'completed',
+    startTree: t1,
+    endTree: t2,
+    concurrentWriters: false,
+    touchedPaths: [],
+    opaqueTools: [],
+    summary: emptySummary,
+    ...opts
+  })
+
+  // 1. Read-only + structured overlap -> neither is flagged concurrentWriters
+  const roAndWrite = resolveWorkspaceAttribution([
+    makeRec('ro', { writeActivity: 'read_only', windowOverlappedIds: new Set(['wr']) }),
+    makeRec('wr', { writeActivity: 'structured', touchedPaths: ['a.js'], windowOverlappedIds: new Set(['ro']) })
+  ])
+  assert.equal(roAndWrite[0].concurrentWriters, false)
+  assert.equal(roAndWrite[0].workspaceAttribution, 'none')
+  assert.equal(roAndWrite[1].concurrentWriters, false)
+  assert.equal(roAndWrite[1].workspaceAttribution, 'exact')
+
+  // 2. Read-only + opaque overlap -> read-only is cleared, opaque is exact (no competing writer)
+  const roAndOpaque = resolveWorkspaceAttribution([
+    makeRec('ro', { writeActivity: 'read_only', windowOverlappedIds: new Set(['op']) }),
+    makeRec('op', { writeActivity: 'opaque', opaqueTools: ['bash'], windowOverlappedIds: new Set(['ro']) })
+  ])
+  assert.equal(roAndOpaque[0].workspaceAttribution, 'none')
+  assert.equal(roAndOpaque[1].concurrentWriters, false)
+  assert.equal(roAndOpaque[1].workspaceAttribution, 'exact')
+
+  // 3. Disjoint structured overlap -> path_filtered, concurrentWriters false
+  const disjoint = resolveWorkspaceAttribution([
+    makeRec('a', { writeActivity: 'structured', touchedPaths: ['a.js'], windowOverlappedIds: new Set(['b']) }),
+    makeRec('b', { writeActivity: 'structured', touchedPaths: ['b.js'], windowOverlappedIds: new Set(['a']) })
+  ])
+  assert.equal(disjoint[0].concurrentWriters, false)
+  assert.equal(disjoint[0].workspaceAttribution, 'path_filtered')
+  assert.equal(disjoint[1].concurrentWriters, false)
+  assert.equal(disjoint[1].workspaceAttribution, 'path_filtered')
+
+  // 4. Overlapping structured path -> ambiguous
+  const overlap = resolveWorkspaceAttribution([
+    makeRec('a', { writeActivity: 'structured', touchedPaths: ['a.js', 'shared.js'], windowOverlappedIds: new Set(['b']) }),
+    makeRec('b', { writeActivity: 'structured', touchedPaths: ['b.js', 'shared.js'], windowOverlappedIds: new Set(['a']) })
+  ])
+  assert.equal(overlap[0].concurrentWriters, true)
+  assert.equal(overlap[0].workspaceAttribution, 'ambiguous')
+  assert.equal(overlap[1].concurrentWriters, true)
+  assert.equal(overlap[1].workspaceAttribution, 'ambiguous')
+
+  // 5. Structured + opaque -> both ambiguous
+  const structOpaque = resolveWorkspaceAttribution([
+    makeRec('a', { writeActivity: 'structured', touchedPaths: ['a.js'], windowOverlappedIds: new Set(['b']) }),
+    makeRec('b', { writeActivity: 'opaque', opaqueTools: ['bash'], windowOverlappedIds: new Set(['a']) })
+  ])
+  assert.equal(structOpaque[0].workspaceAttribution, 'ambiguous')
+  assert.equal(structOpaque[1].workspaceAttribution, 'ambiguous')
+
+  // 6. Structured + missing-log peer (unknown) -> both ambiguous
+  const structUnknown = resolveWorkspaceAttribution([
+    makeRec('a', { writeActivity: 'structured', touchedPaths: ['a.js'], windowOverlappedIds: new Set(['ext']) }),
+    makeRec('ext', { hasLog: false, writeActivity: 'unknown', windowOverlappedIds: new Set(['a']) })
+  ])
+  assert.equal(structUnknown[0].workspaceAttribution, 'ambiguous')
+  assert.equal(structUnknown[1].workspaceAttribution, 'ambiguous')
+
+  // 7. Reactivation window: A runs [1,2] and [5,6], B runs [3,4] -> A's startTree..endTree spans B
+  const treeArt = buildRunTreeArtifacts({
+    rootId: 'root',
+    rootSummary: emptySummary,
+    rootStatus: 'completed',
+    rootReason: 'completed',
+    childRecords: [
+      makeRec('a', { writeActivity: 'structured', touchedPaths: ['a.js'], windowOverlappedIds: new Set(['b']) }),
+      makeRec('b', { writeActivity: 'opaque', opaqueTools: ['bash'], windowOverlappedIds: new Set() })
+    ]
+  })
+  assert.equal(treeArt.subagents.concurrentWriters, true)
+  assert.equal(treeArt.subagents.items[0].workspaceAttribution, 'ambiguous')
+  assert.equal(treeArt.subagents.items[1].workspaceAttribution, 'exact')
+})
+
+test('workspaceDiff supports literal path filtering (including brackets) and empty paths fast-path', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { captureWorktreeTree, workspaceDiff } = await import('./snapshots.mjs')
+
+  const dir = mkdtempSync(join(tmpdir(), 'replay-pathdiff-'))
+  try {
+    const git = args => spawnSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+    assert.equal(git(['init', '-q']).status, 0)
+    assert.equal(git(['config', 'user.email', 'test@localhost']).status, 0)
+    assert.equal(git(['config', 'user.name', 'Test']).status, 0)
+    writeFileSync(join(dir, 'a.txt'), 'a1\n')
+    writeFileSync(join(dir, 'b.txt'), 'b1\n')
+    writeFileSync(join(dir, '[id].txt'), 'id1\n')
+    assert.equal(git(['add', '.']).status, 0)
+    assert.equal(git(['commit', '-q', '-m', 'init']).status, 0)
+    const startTree = captureWorktreeTree(dir)
+
+    writeFileSync(join(dir, 'a.txt'), 'a2\n')
+    writeFileSync(join(dir, 'b.txt'), 'b2\n')
+    writeFileSync(join(dir, '[id].txt'), 'id2\n')
+    const endTree = captureWorktreeTree(dir)
+
+    const filtered = workspaceDiff(dir, { baseRef: startTree, tree: endTree, paths: ['a.txt', '[id].txt'] })
+    assert.equal(filtered.hasChanges, true)
+    assert.deepEqual(filtered.changedFiles.sort(), ['[id].txt', 'a.txt'])
+    assert.doesNotMatch(filtered.patch, /b\.txt/)
+
+    const emptyPaths = workspaceDiff(dir, { baseRef: startTree, tree: endTree, paths: [] })
+    assert.equal(emptyPaths.hasChanges, false)
+    assert.equal(emptyPaths.patch, '')
+
+    const sameTree = workspaceDiff(dir, { baseRef: startTree, tree: startTree })
+    assert.equal(sameTree.hasChanges, false)
+    assert.equal(sameTree.patch, '')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('regression: ~/, workspace-root/change, computeWindowOverlaps, root/ancestor writes, and path_filtered pipeline', async () => {
+  const { mkdtempSync, realpathSync, symlinkSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join, resolve } = await import('node:path')
+  const { analyzeToolWrites, computeWindowOverlaps, normalizeWorkspacePath, resolveWorkspaceAttribution, nullUsage } = await import('./tree.mjs')
+  const { captureWorktreeTree, workspaceDiff } = await import('./snapshots.mjs')
+
+  const cwd = resolve('/tmp/repo-root')
+  // ~/ paths fail closed instead of being treated as literal repo-relative paths
+  assert.equal(normalizeWorkspacePath('~/proj/a.js', cwd), null)
+  assert.equal(normalizeWorkspacePath('~', cwd), null)
+  assert.equal(analyzeToolWrites([
+    { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: '~/proj/a.js' }) } }
+  ], { cwd }).writeActivity, 'opaque')
+
+  // workspace-root/change fails closed only when host is set or cwd actually changes
+  assert.equal(analyzeToolWrites([
+    { type: 'workspace-root/change', data: { cwd } },
+    { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: 'a.js' }) } }
+  ], { cwd }).writeActivity, 'structured')
+  assert.equal(analyzeToolWrites([
+    { type: 'workspace-root/change', data: { cwd: '/tmp/other-root' } },
+    { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: 'a.js' }) } }
+  ], { cwd }).writeActivity, 'opaque')
+  assert.equal(analyzeToolWrites([
+    { type: 'workspace-root/change', data: { cwd, host: { id: 'remote', cwd } } },
+    { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: 'a.js' }) } }
+  ], { cwd }).writeActivity, 'opaque')
+
+  // Tree-internal delegation tools stay read_only; session_send_message fails closed to opaque
+  assert.equal(analyzeToolWrites([
+    { type: 'tool/call', data: { name: 'subagent', arguments: '{}' } },
+    { type: 'tool/call', data: { name: 'subagent_fork', arguments: '{}' } },
+    { type: 'tool/call', data: { name: 'send_message', arguments: '{}' } },
+    { type: 'tool/call', data: { name: 'interrupt_agent', arguments: '{}' } }
+  ], { cwd }).writeActivity, 'read_only')
+  const extMsg = analyzeToolWrites([
+    { type: 'tool/call', data: { name: 'session_send_message', arguments: '{}' } }
+  ], { cwd })
+  assert.equal(extMsg.writeActivity, 'opaque')
+  assert.deepEqual(extMsg.opaqueTools, ['session_send_message'])
+
+  // Symlinked header.cwd matches realpath in workspace-root/change without false opaque
+  const symParent = mkdtempSync(join(tmpdir(), 'replay-sym-'))
+  try {
+    const realDir = realpathSync(symParent)
+    const linkPath = join(symParent, 'link-root')
+    symlinkSync(realDir, linkPath)
+    assert.equal(analyzeToolWrites([
+      { type: 'workspace-root/change', data: { cwd: realDir } },
+      { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: 'a.js' }) } }
+    ], { cwd: linkPath }).writeActivity, 'structured')
+  } finally {
+    rmSync(symParent, { recursive: true, force: true })
+  }
+
+  // computeWindowOverlaps: reactivation gap [1,2]+[5,6] vs [3,4], unclosed span, lineage separation, catalog-only peer
+  const t1 = '1'.repeat(40)
+  const t2 = '2'.repeat(40)
+  const emptySummary = { steps: 1, modelCalls: 1, attemptsWithoutMessage: 0, toolCalls: 1, toolErrors: 0, usage: nullUsage() }
+  const recs = [
+    { id: 'a', parentId: 'root', depth: 1, hasLog: true, writeActivity: 'structured', touchedPaths: ['a.txt'], startTree: t1, endTree: t2, firstStartTick: 1, lastEndTick: 6, spans: [{ startTick: 1, endTick: 2 }, { startTick: 5, endTick: 6 }], summary: emptySummary },
+    { id: 'b', parentId: 'root', depth: 1, hasLog: true, writeActivity: 'opaque', opaqueTools: ['bash'], startTree: t1, endTree: t2, firstStartTick: 3, lastEndTick: 4, spans: [{ startTick: 3, endTick: 4 }], summary: emptySummary },
+    { id: 'child-of-a', parentId: 'a', depth: 2, hasLog: true, writeActivity: 'structured', touchedPaths: ['c.txt'], startTree: t1, endTree: t2, firstStartTick: 1, lastEndTick: 2, spans: [{ startTick: 1, endTick: 2 }], summary: emptySummary },
+    { id: 'cat', parentId: 'root', depth: 1, hasLog: false, writeActivity: 'unknown', touchedPaths: [], startTree: null, endTree: null, firstStartTick: null, lastEndTick: null, spans: [], summary: emptySummary }
+  ]
+  const isAncestor = (cand, target) => cand === 'a' && target === 'child-of-a'
+  computeWindowOverlaps(recs, { finalTick: 7, isAncestor })
+  assert.equal(recs[0].windowOverlappedIds.has('b'), true) // reactivation window spans [3,4]
+  assert.equal(recs[0].windowOverlappedIds.has('child-of-a'), false) // lineage excluded from concurrentWriters
+  assert.equal(recs[0].lineageOverlappedIds.has('child-of-a'), true) // lineage tracked for attribution
+  assert.equal(recs[0].windowOverlappedIds.has('cat'), true) // catalog-only peer included conservatively
+  assert.equal(recs[1].windowOverlappedIds.has('a'), false) // b's own [3,4] does not overlap a's spans
+  assert.equal(recs[1].windowOverlappedIds.has('cat'), true)
+  assert.equal(recs[3].windowOverlappedIds, null)
+  assert.equal(recs[3].lineageOverlappedIds, null)
+
+  // Depth-1 parent A with overlapping depth-2 descendant B never gets a false 'exact' diff
+  const lineageOpaque = [
+    { id: 'A', parentId: 'root', depth: 1, hasLog: true, writeActivity: 'structured', touchedPaths: ['a.txt'], startTree: t1, endTree: t2, firstStartTick: 1, lastEndTick: 10, spans: [{ startTick: 1, endTick: 10 }] },
+    { id: 'B', parentId: 'A', depth: 2, hasLog: true, writeActivity: 'opaque', opaqueTools: ['bash'], startTree: t1, endTree: t2, firstStartTick: 2, lastEndTick: 6, spans: [{ startTick: 2, endTick: 6 }] }
+  ]
+  const isAofB = (cand, target) => cand === 'A' && target === 'B'
+  computeWindowOverlaps(lineageOpaque, { finalTick: 11, isAncestor: isAofB })
+  assert.equal(lineageOpaque[0].windowOverlappedIds.has('B'), false)
+  assert.equal(lineageOpaque[0].lineageOverlappedIds.has('B'), true)
+  const lineageOpaqueAtt = resolveWorkspaceAttribution(lineageOpaque)
+  assert.equal(lineageOpaqueAtt[0].concurrentWriters, false)
+  assert.equal(lineageOpaqueAtt[0].workspaceAttribution, 'ambiguous')
+
+  const lineageDisjoint = [
+    { id: 'A', parentId: 'root', depth: 1, hasLog: true, writeActivity: 'structured', touchedPaths: ['a.txt'], startTree: t1, endTree: t2, firstStartTick: 1, lastEndTick: 10, spans: [{ startTick: 1, endTick: 10 }] },
+    { id: 'B', parentId: 'A', depth: 2, hasLog: true, writeActivity: 'structured', touchedPaths: ['b.txt'], startTree: t1, endTree: t2, firstStartTick: 2, lastEndTick: 6, spans: [{ startTick: 2, endTick: 6 }] }
+  ]
+  computeWindowOverlaps(lineageDisjoint, { finalTick: 11, isAncestor: isAofB })
+  const lineageDisjointAtt = resolveWorkspaceAttribution(lineageDisjoint)
+  assert.equal(lineageDisjointAtt[0].concurrentWriters, false)
+  assert.equal(lineageDisjointAtt[0].workspaceAttribution, 'path_filtered')
+
+  // Unclosed span extends winEnd to finalTick
+  const unclosedRecs = [
+    { id: 'u', parentId: 'root', depth: 1, hasLog: true, writeActivity: 'structured', touchedPaths: ['a.txt'], startTree: t1, endTree: null, firstStartTick: 1, lastEndTick: 2, spans: [{ startTick: 1, endTick: 2 }, { startTick: 3, endTick: 7, unclosed: true }] },
+    { id: 'late', parentId: 'root', depth: 1, hasLog: true, writeActivity: 'opaque', opaqueTools: ['bash'], startTree: t1, endTree: t2, firstStartTick: 4, lastEndTick: 5, spans: [{ startTick: 4, endTick: 5 }] }
+  ]
+  computeWindowOverlaps(unclosedRecs, { finalTick: 7, isAncestor: () => false })
+  assert.equal(unclosedRecs[0].windowOverlappedIds.has('late'), true)
+  assert.equal(resolveWorkspaceAttribution(unclosedRecs)[0].workspaceAttribution, 'ambiguous')
+
+  // Root-window write and lineage write prevent false exact attribution while keeping concurrentWriters scoped to peers
+  const rootWriteAtt = resolveWorkspaceAttribution([
+    {
+      id: 'sub',
+      parentId: 'root',
+      depth: 1,
+      hasLog: true,
+      writeActivity: 'structured',
+      touchedPaths: ['sub.txt'],
+      startTree: t1,
+      endTree: t2,
+      windowOverlappedIds: new Set(),
+      rootWindowWrite: { writeActivity: 'structured', touchedPaths: ['readme.md'] }
+    },
+    {
+      id: 'sub-opaque-root',
+      parentId: 'root',
+      depth: 1,
+      hasLog: true,
+      writeActivity: 'structured',
+      touchedPaths: ['sub.txt'],
+      startTree: t1,
+      endTree: t2,
+      windowOverlappedIds: new Set(),
+      rootWindowWrite: { writeActivity: 'opaque', opaqueTools: ['bash'] }
+    },
+    {
+      id: 'nested',
+      parentId: 'sub',
+      depth: 2,
+      hasLog: true,
+      writeActivity: 'structured',
+      touchedPaths: ['leaf.txt'],
+      startTree: t1,
+      endTree: t2,
+      windowOverlappedIds: new Set(),
+      lineageWriters: [{ writeActivity: 'opaque', opaqueTools: ['bash'] }]
+    }
+  ])
+  assert.equal(rootWriteAtt[0].concurrentWriters, false)
+  assert.equal(rootWriteAtt[0].workspaceAttribution, 'path_filtered')
+  assert.equal(rootWriteAtt[1].concurrentWriters, false)
+  assert.equal(rootWriteAtt[1].workspaceAttribution, 'ambiguous')
+  assert.equal(rootWriteAtt[2].concurrentWriters, false)
+  assert.equal(rootWriteAtt[2].workspaceAttribution, 'ambiguous')
+
+  // End-to-end disjoint structured pipeline -> path_filtered real workspaceDiff
+  const dir = mkdtempSync(join(tmpdir(), 'replay-e2e-attr-'))
+  try {
+    const git = args => spawnSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+    assert.equal(git(['init', '-q']).status, 0)
+    assert.equal(git(['config', 'user.email', 'test@localhost']).status, 0)
+    assert.equal(git(['config', 'user.name', 'Test']).status, 0)
+    writeFileSync(join(dir, 'a.txt'), 'a1\n')
+    writeFileSync(join(dir, 'b.txt'), 'b1\n')
+    assert.equal(git(['add', '.']).status, 0)
+    assert.equal(git(['commit', '-q', '-m', 'init']).status, 0)
+    const startTree = captureWorktreeTree(dir)
+    writeFileSync(join(dir, 'a.txt'), 'a2\n')
+    writeFileSync(join(dir, 'b.txt'), 'b2\n')
+    const endTree = captureWorktreeTree(dir)
+
+    const wA = analyzeToolWrites([{ type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: 'a.txt' }) } }], { cwd: dir })
+    const wB = analyzeToolWrites([{ type: 'tool/call', data: { name: 'edit', arguments: JSON.stringify({ file_path: 'b.txt' }) } }], { cwd: dir })
+    const pair = [
+      { id: 'A', parentId: 'root', depth: 1, hasLog: true, ...wA, startTree, endTree, firstStartTick: 1, lastEndTick: 4, spans: [{ startTick: 1, endTick: 4 }] },
+      { id: 'B', parentId: 'root', depth: 1, hasLog: true, ...wB, startTree, endTree, firstStartTick: 2, lastEndTick: 3, spans: [{ startTick: 2, endTick: 3 }] }
+    ]
+    computeWindowOverlaps(pair, { finalTick: 5, isAncestor: () => false })
+    const att = resolveWorkspaceAttribution(pair)
+    assert.equal(att[0].workspaceAttribution, 'path_filtered')
+    assert.equal(att[0].concurrentWriters, false)
+    const diffA = workspaceDiff(dir, { baseRef: att[0].startTree, tree: att[0].endTree, paths: att[0].touchedPaths })
+    assert.deepEqual(diffA.changedFiles, ['a.txt'])
+    assert.doesNotMatch(diffA.patch, /b\.txt/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 
 
 

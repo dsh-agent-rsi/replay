@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs'
+import { isAbsolute, posix, relative, resolve, sep } from 'node:path'
+
 export const USAGE_FIELDS = Object.freeze([
   'inputTokens',
   'cacheReadTokens',
@@ -5,6 +8,276 @@ export const USAGE_FIELDS = Object.freeze([
   'outputTokens',
   'reasoningTokens'
 ])
+
+export const WRITE_ACTIVITY = Object.freeze(['read_only', 'structured', 'opaque', 'unknown'])
+export const WORKSPACE_ATTRIBUTION = Object.freeze(['none', 'exact', 'path_filtered', 'ambiguous', 'unknown'])
+
+// Verified DSH 0.3.0-rc.4 tools with zero direct workspace file writes (tree-internal delegation tools
+// spawn/message tracked subagents whose own logs are accounted for separately). Unknown/custom/MCP tools
+// and `session_send_message` (steers untracked top-level sessions) intentionally fail closed to opaque.
+const READ_ONLY_TOOLS = new Set([
+  'read', 'read_image', 'glob', 'grep',
+  'web_search', 'web_fetch',
+  'subagent', 'subagent_fork', 'send_message', 'interrupt_agent',
+  'list_agents', 'wait_agent', 'list_subagent_models',
+  'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
+  'job_output', 'job_list',
+  'terminal_read', 'terminal_list',
+  'list_host', 'cordis_inspect',
+  'team_task_list', 'team_task_get',
+  'get_goal', 'schedule_list', 'schedule_view',
+  'ask_user_question', 'present'
+])
+
+const STRUCTURED_WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
+const PATCH_HEADER_PREFIXES = ['*** Add File: ', '*** Update File: ', '*** Delete File: ', '*** Move to: ']
+const CASE_INSENSITIVE = process.platform === 'win32' || process.platform === 'darwin'
+
+function pathKey(p) {
+  return CASE_INSENSITIVE ? p.toLowerCase() : p
+}
+
+function canonicalDirKey(p) {
+  try {
+    return pathKey((realpathSync.native ?? realpathSync)(p))
+  } catch {
+    return pathKey(resolve(p))
+  }
+}
+
+export function normalizeWorkspacePath(rawPath, cwd = null) {
+  if (typeof rawPath !== 'string' || rawPath.includes('\0')) return null
+  const trimmed = rawPath.trim()
+  if (!trimmed) return null
+  // DSH expands leading ~ / ~/ against the user home directory (fail closed).
+  if (trimmed === '~' || /^~[\\/]/.test(trimmed)) return null
+  if (cwd != null) {
+    const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(cwd, trimmed)
+    const rel = relative(cwd, abs)
+    if (!rel || rel === '.' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return null
+    return rel.split(sep).join('/')
+  }
+  if (trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed)) return null
+  const norm = posix.normalize(trimmed.replaceAll('\\', '/'))
+  if (!norm || norm === '.' || norm === '..' || norm.startsWith('../') || norm.startsWith('/')) return null
+  return norm
+}
+
+function parseToolArgs(raw) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw
+  if (typeof raw !== 'string') return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export function analyzeToolWrites(events, { cwd = null } = {}) {
+  if (!Array.isArray(events)) {
+    return { writeActivity: 'unknown', touchedPaths: [], opaqueTools: [] }
+  }
+  const touched = new Set()
+  const opaque = new Set()
+  const canonicalCwdKey = cwd != null ? canonicalDirKey(cwd) : null
+  let seenEventCwdKey = null
+  for (const event of events) {
+    if (event?.type === 'workspace-root/change') {
+      if (event.data?.host != null) {
+        opaque.add('workspace-root/change')
+      } else if (typeof event.data?.cwd === 'string') {
+        const nextKey = canonicalDirKey(event.data.cwd)
+        if (canonicalCwdKey != null) {
+          if (nextKey !== canonicalCwdKey) opaque.add('workspace-root/change')
+        } else if (seenEventCwdKey != null && nextKey !== seenEventCwdKey) {
+          opaque.add('workspace-root/change')
+        }
+        seenEventCwdKey = nextKey
+      } else {
+        opaque.add('workspace-root/change')
+      }
+      continue
+    }
+    if (event?.type === 'tool/ptc-dispatch' || event?.type === 'tool/ptc-dispatch-start') {
+      opaque.add(event.type)
+      continue
+    }
+    if (event?.type !== 'tool/call') continue
+    const name = event.data?.name
+    if (typeof name !== 'string' || !name.trim()) {
+      opaque.add('<unknown>')
+      continue
+    }
+    if (READ_ONLY_TOOLS.has(name)) continue
+    if (!STRUCTURED_WRITE_TOOLS.has(name)) {
+      opaque.add(name)
+      continue
+    }
+    const args = parseToolArgs(event.data?.arguments)
+    if (!args) {
+      opaque.add(name)
+      continue
+    }
+    if (name === 'write' || name === 'edit') {
+      const norm = normalizeWorkspacePath(args.file_path, cwd)
+      if (!norm) opaque.add(name)
+      else touched.add(norm)
+    } else if (name === 'str_replace_editor') {
+      if (typeof args.command !== 'string' || !args.command.trim()) {
+        opaque.add(name)
+        continue
+      }
+      if (args.command === 'view') continue
+      const norm = normalizeWorkspacePath(args.path, cwd)
+      if (!norm) opaque.add(name)
+      else touched.add(norm)
+    } else if (name === 'apply_patch') {
+      if (typeof args.input !== 'string') {
+        opaque.add(name)
+        continue
+      }
+      const extracted = []
+      let invalid = false
+      for (const line of args.input.split(/\r?\n/)) {
+        const prefix = PATCH_HEADER_PREFIXES.find(p => line.startsWith(p))
+        if (!prefix) continue
+        const norm = normalizeWorkspacePath(line.slice(prefix.length), cwd)
+        if (!norm) {
+          invalid = true
+          break
+        }
+        extracted.push(norm)
+      }
+      if (invalid || extracted.length === 0) {
+        opaque.add(name)
+        continue
+      }
+      for (const p of extracted) touched.add(p)
+    }
+  }
+  const touchedPaths = [...touched].sort()
+  const opaqueTools = [...opaque].sort()
+  const writeActivity = opaqueTools.length > 0
+    ? 'opaque'
+    : touchedPaths.length > 0 ? 'structured' : 'read_only'
+  return { writeActivity, touchedPaths, opaqueTools }
+}
+
+export function computeWindowOverlaps(childRecords, { finalTick, isAncestor = () => false } = {}) {
+  for (const rec of childRecords) {
+    if (rec.firstStartTick == null) {
+      rec.windowOverlappedIds = null
+      rec.lineageOverlappedIds = null
+      continue
+    }
+    const spans = Array.isArray(rec.spans) ? rec.spans : []
+    const winStart = rec.firstStartTick
+    const hasUnclosed = spans.some(s => s.unclosed || s.endTick >= finalTick)
+    const winEnd = hasUnclosed ? finalTick : (rec.lastEndTick ?? finalTick)
+    const overlapped = new Set()
+    const lineageOverlapped = new Set()
+    for (const other of childRecords) {
+      if (other.id === rec.id) continue
+      // Catalog-only peers have unknown timing, so conservatively treat them as overlapping.
+      const otherSpans = Array.isArray(other.spans) ? other.spans : []
+      const overlapsWindow = other.firstStartTick == null
+        || otherSpans.some(s => s.startTick < winEnd && s.endTick > winStart)
+      if (!overlapsWindow) continue
+      if (isAncestor(rec.id, other.id) || isAncestor(other.id, rec.id)) {
+        lineageOverlapped.add(other.id)
+      } else {
+        overlapped.add(other.id)
+      }
+    }
+    rec.windowOverlappedIds = overlapped
+    rec.lineageOverlappedIds = lineageOverlapped
+  }
+  return childRecords
+}
+
+function isPotentialWriter(rec) {
+  return rec.writeActivity !== 'read_only'
+}
+
+function allDisjointStructuredWith(rec, peers) {
+  if (rec.writeActivity !== 'structured' || rec.touchedPaths.length === 0) return false
+  const myKeys = new Set(rec.touchedPaths.map(pathKey))
+  return peers.every(peer =>
+    peer.writeActivity === 'structured'
+    && Array.isArray(peer.touchedPaths)
+    && peer.touchedPaths.length > 0
+    && peer.touchedPaths.every(p => !myKeys.has(pathKey(p)))
+  )
+}
+
+export function resolveWorkspaceAttribution(childRecords) {
+  const byId = new Map()
+  for (const rec of childRecords) {
+    byId.set(rec.id, {
+      ...rec,
+      writeActivity: rec.writeActivity ?? 'unknown',
+      touchedPaths: Array.isArray(rec.touchedPaths) ? rec.touchedPaths : [],
+      opaqueTools: Array.isArray(rec.opaqueTools) ? rec.opaqueTools : []
+    })
+  }
+  return childRecords.map(raw => {
+    const rec = byId.get(raw.id)
+    const wa = rec.writeActivity
+    if (wa === 'read_only') {
+      return { ...rec, concurrentWriters: false, workspaceAttribution: 'none' }
+    }
+    const extraPeers = []
+    if (rec.rootWindowWrite && isPotentialWriter(rec.rootWindowWrite)) {
+      extraPeers.push(rec.rootWindowWrite)
+    }
+    if (rec.lineageOverlappedIds != null) {
+      for (const relId of rec.lineageOverlappedIds) {
+        const relPeer = byId.get(relId)
+        if (relPeer && isPotentialWriter(relPeer)) extraPeers.push(relPeer)
+      }
+    }
+    if (Array.isArray(rec.lineageWriters)) {
+      for (const relPeer of rec.lineageWriters) {
+        if (relPeer && isPotentialWriter(relPeer)) extraPeers.push(relPeer)
+      }
+    }
+    if (rec.windowOverlappedIds == null) {
+      if (rec.concurrentWriters === true) {
+        return { ...rec, concurrentWriters: true, workspaceAttribution: 'ambiguous' }
+      }
+      if (extraPeers.length > 0) {
+        return allDisjointStructuredWith(rec, extraPeers)
+          ? { ...rec, concurrentWriters: false, workspaceAttribution: (rec.startTree && rec.endTree) ? 'path_filtered' : 'unknown' }
+          : { ...rec, concurrentWriters: false, workspaceAttribution: 'ambiguous' }
+      }
+      return {
+        ...rec,
+        concurrentWriters: false,
+        workspaceAttribution: (rec.startTree && rec.endTree) ? 'exact' : 'unknown'
+      }
+    }
+    const overlapIds = [...rec.windowOverlappedIds]
+    const writerPeers = overlapIds.map(id => byId.get(id)).filter(p => p && isPotentialWriter(p))
+    const concurrentWriters = writerPeers.length > 0 && !allDisjointStructuredWith(rec, writerPeers)
+    const attributionPeers = [...writerPeers, ...extraPeers]
+    if (attributionPeers.length === 0) {
+      return {
+        ...rec,
+        concurrentWriters: false,
+        workspaceAttribution: (rec.startTree && rec.endTree) ? 'exact' : 'unknown'
+      }
+    }
+    if (allDisjointStructuredWith(rec, attributionPeers)) {
+      return {
+        ...rec,
+        concurrentWriters: false,
+        workspaceAttribution: (rec.startTree && rec.endTree) ? 'path_filtered' : 'unknown'
+      }
+    }
+    return { ...rec, concurrentWriters, workspaceAttribution: 'ambiguous' }
+  })
+}
 
 export function nullUsage() {
   return Object.fromEntries(USAGE_FIELDS.map(field => [field, null]))
@@ -111,7 +384,10 @@ export function buildRunTreeArtifacts({
   activations = [],
   childRecords = []
 }) {
-  const items = childRecords.map(child => ({
+  const attributedRecords = childRecords.every(c => typeof c.workspaceAttribution === 'string')
+    ? childRecords
+    : resolveWorkspaceAttribution(childRecords)
+  const items = attributedRecords.map(child => ({
     id: child.id,
     parentId: child.parentId,
     depth: child.depth,
@@ -126,6 +402,11 @@ export function buildRunTreeArtifacts({
     ...(child.startTree && { startTree: child.startTree }),
     ...(child.endTree && { endTree: child.endTree }),
     concurrentWriters: Boolean(child.concurrentWriters),
+    writeActivity: child.writeActivity ?? 'unknown',
+    workspaceAttribution: child.workspaceAttribution ?? 'unknown',
+    ...(child.touchedPaths?.length && { touchedPaths: child.touchedPaths }),
+    ...(child.opaqueTools?.length && { opaqueTools: child.opaqueTools }),
+    ...(child.workspaceDiff && { workspaceDiff: child.workspaceDiff }),
     steps: child.summary.steps,
     modelCalls: child.summary.modelCalls,
     attemptsWithoutMessage: child.summary.attemptsWithoutMessage,
@@ -224,7 +505,7 @@ export function buildRunTreeArtifacts({
   }
 }
 
-export async function collectOfflineTree(sessionData, rootId, rootEvents, { fromSeq = 0 } = {}) {
+export async function collectOfflineTree(sessionData, rootId, rootEvents, { fromSeq = 0, cwd = null } = {}) {
   const ownRootEvents = fromSeq > 0 ? rootEvents.filter(e => e.seq >= fromSeq) : rootEvents
   const rootSummary = summarizeEvents(ownRootEvents, { zeroIfEmpty: false })
   const rootFinish = rootSummary.finish?.kind ?? 'unknown'
@@ -253,6 +534,7 @@ export async function collectOfflineTree(sessionData, rootId, rootEvents, { from
       }
       if (childEvents) {
         const summary = summarizeEvents(childEvents, { zeroIfEmpty: true })
+        const writeInfo = analyzeToolWrites(childEvents, { cwd })
         const { status, stopReason } = deriveChildStatus(summary)
         childRecords.push({
           id: entry.id,
@@ -270,6 +552,8 @@ export async function collectOfflineTree(sessionData, rootId, rootEvents, { from
           startTree: null,
           endTree: null,
           concurrentWriters: false,
+          windowOverlappedIds: null,
+          ...writeInfo,
           summary
         })
         await walk(entry.id, childEvents, depth + 1)
@@ -290,6 +574,10 @@ export async function collectOfflineTree(sessionData, rootId, rootEvents, { from
           startTree: null,
           endTree: null,
           concurrentWriters: false,
+          windowOverlappedIds: null,
+          writeActivity: 'unknown',
+          touchedPaths: [],
+          opaqueTools: [],
           summary: {
             steps: null,
             modelCalls: null,

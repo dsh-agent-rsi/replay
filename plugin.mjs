@@ -51,7 +51,7 @@ async function query(ctx, cfg) {
         ? data.inheritedEventCount : 0
       const own = range.slice(inherited)
       if (cfg.tree || own.some(e => e.type === 'subagent/catalog')) {
-        treeData = await collectOfflineTree(ctx.sessionData, cfg.id, range, { fromSeq: inherited })
+        treeData = await collectOfflineTree(ctx.sessionData, cfg.id, range, { fromSeq: inherited, cwd: data.header?.cwd ?? null })
       }
     }
     return {

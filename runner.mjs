@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { originalPrompt } from './selection.mjs'
-import { captureWorktreeTree, samePath } from './snapshots.mjs'
-import { buildRunTreeArtifacts, collectCatalogChildren, deriveChildStatus, nullUsage, summarizeEvents } from './tree.mjs'
+import { captureWorktreeTree, realpath, samePath, workspaceDiff } from './snapshots.mjs'
+import { analyzeToolWrites, buildRunTreeArtifacts, collectCatalogChildren, computeWindowOverlaps, deriveChildStatus, nullUsage, resolveWorkspaceAttribution, summarizeEvents } from './tree.mjs'
 
 function buildInput(history, at, rerun, variant, { allowAgentMessage = false } = {}) {
   if (variant?.prompt) {
@@ -69,7 +69,8 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
     ...(variant?.reasoningEffort && { reasoningEffort: variant.reasoningEffort })
   }
   const trackedIds = new Set([id])
-  const activeRunToChild = new Map()
+  let tick = 0
+  const activeRunSpan = new Map()
   const activations = []
   const childMeta = new Map()
   const disposers = []
@@ -123,6 +124,8 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
     disposers.push(ctx.on('subagent/start', info => {
       if (!info || !trackedIds.has(info.parentSessionId)) return
       trackedIds.add(info.id)
+      const startTick = ++tick
+      const rootSeq = agent.session.seq
       const parentDepth = childMeta.get(info.parentSessionId)?.depth ?? 0
       let meta = childMeta.get(info.id)
       if (!meta) {
@@ -139,17 +142,21 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
           endTree: null,
           stopReason: null,
           concurrentWriters: false,
+          firstStartTick: startTick,
+          lastEndTick: null,
+          rootFirstSeq: rootSeq,
+          rootLastSeq: null,
+          spans: [],
           parentSeq: null
         }
         childMeta.set(info.id, meta)
+      } else {
+        if (meta.firstStartTick == null) meta.firstStartTick = startTick
+        if (meta.rootFirstSeq == null) meta.rootFirstSeq = rootSeq
       }
-      activeRunToChild.set(info.runId, info.id)
-      for (const activeId of activeRunToChild.values()) {
-        if (activeId === info.id || isAncestor(activeId, info.id) || isAncestor(info.id, activeId)) continue
-        meta.concurrentWriters = true
-        const entry = childMeta.get(activeId)
-        if (entry) entry.concurrentWriters = true
-      }
+      const span = { startTick, endTick: Infinity, unclosed: false }
+      meta.spans.push(span)
+      activeRunSpan.set(info.runId, { childId: info.id, span })
       activations.push({
         runId: info.runId,
         parentId: info.parentSessionId,
@@ -161,10 +168,18 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
 
     disposers.push(ctx.on('subagent/end', info => {
       if (!info || !trackedIds.has(info.id)) return
-      activeRunToChild.delete(info.runId)
+      const endTick = ++tick
+      const rootSeq = agent.session.seq
+      const active = activeRunSpan.get(info.runId)
+      if (active) {
+        active.span.endTick = endTick
+        activeRunSpan.delete(info.runId)
+      }
       const meta = childMeta.get(info.id)
       if (meta) {
         meta.stopReason = info.stopReason ?? meta.stopReason
+        meta.lastEndTick = endTick
+        meta.rootLastSeq = rootSeq
         meta.endTree = captureWorktreeTree(cwd)
       }
     }))
@@ -231,6 +246,11 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
           endTree: null,
           stopReason: null,
           concurrentWriters: false,
+          firstStartTick: null,
+          lastEndTick: null,
+          rootFirstSeq: null,
+          rootLastSeq: null,
+          spans: [],
           parentSeq: entry.parentSeq
         }
         childMeta.set(entry.id, meta)
@@ -243,6 +263,14 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
       trackedIds.add(entry.id)
     }
 
+    const finalTick = ++tick
+    for (const active of activeRunSpan.values()) {
+      active.span.endTick = finalTick
+      active.span.unclosed = true
+    }
+    activeRunSpan.clear()
+
+    const canonicalCwd = realpath(cwd)
     const childRecords = []
     for (const meta of childMeta.values()) {
       let childEvents = null
@@ -280,18 +308,25 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
               endTree: null,
               stopReason: null,
               concurrentWriters: false,
+              firstStartTick: null,
+              lastEndTick: null,
+              rootFirstSeq: null,
+              rootLastSeq: null,
+              spans: [],
               parentSeq: nested.parentSeq
             })
             trackedIds.add(nested.id)
           }
         }
         const summary = summarizeEvents(childEvents, { zeroIfEmpty: true })
+        const writeInfo = analyzeToolWrites(childEvents, { cwd: canonicalCwd })
         const derived = deriveChildStatus(summary, meta.stopReason)
         childRecords.push({
           ...meta,
           hasLog: true,
           status: derived.status,
           stopReason: derived.stopReason ?? meta.stopReason,
+          ...writeInfo,
           summary
         })
       } else {
@@ -299,6 +334,9 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
           ...meta,
           hasLog: false,
           status: meta.stopReason === 'completed' ? 'completed' : (meta.stopReason ? 'incomplete' : 'unknown'),
+          writeActivity: 'unknown',
+          touchedPaths: [],
+          opaqueTools: [],
           summary: {
             steps: null,
             modelCalls: null,
@@ -310,6 +348,43 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
         })
       }
     }
+
+    const lastRootSeq = (events.at(-1)?.seq ?? first - 1) + 1
+    for (const rec of childRecords) {
+      if (rec.spans.some(s => s.unclosed)) rec.endTree = null
+      if (rec.rootFirstSeq != null) {
+        // Rewind to the enclosing step/start so parallel sibling tool calls launched in the same step are captured.
+        let winStartSeq = rec.rootFirstSeq
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i]
+          if (ev.seq < rec.rootFirstSeq && ev.type === 'step/start') {
+            winStartSeq = ev.seq
+            break
+          }
+        }
+        const hasUnclosed = rec.spans.some(s => s.unclosed)
+        const winEndSeq = hasUnclosed ? lastRootSeq : (rec.rootLastSeq ?? lastRootSeq)
+        const rootWindowEvents = events.filter(e => e.seq >= winStartSeq && e.seq < winEndSeq)
+        rec.rootWindowWrite = analyzeToolWrites(rootWindowEvents, { cwd: canonicalCwd })
+      }
+    }
+    computeWindowOverlaps(childRecords, { finalTick, isAncestor })
+
+    const attributedRecords = resolveWorkspaceAttribution(childRecords).map(rec => {
+      if (!rec.startTree || !rec.endTree) return rec
+      if (rec.workspaceAttribution !== 'exact' && rec.workspaceAttribution !== 'path_filtered') return rec
+      try {
+        const diff = workspaceDiff(canonicalCwd, {
+          baseRef: rec.startTree,
+          tree: rec.endTree,
+          maxPatchBytes: 16384,
+          ...(rec.workspaceAttribution === 'path_filtered' && { paths: rec.touchedPaths })
+        })
+        return { ...rec, workspaceDiff: diff }
+      } catch {
+        return { ...rec, workspaceAttribution: 'unknown' }
+      }
+    })
 
     const finish = rootSummary.finish
     const anyLimited = rootLimited || treeLimited
@@ -326,7 +401,7 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
       rootStartTree,
       rootEndTree,
       activations,
-      childRecords
+      childRecords: attributedRecords
     })
     const hasVariant = variant && Object.keys(variant).length > 0
     return {

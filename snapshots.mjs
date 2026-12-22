@@ -224,9 +224,21 @@ export function restore(store, header, event, out) {
   return info
 }
 
-export function workspaceDiff(dir, { baseRef = 'HEAD', store = null, maxPatchBytes = 32768, tree = null } = {}) {
+export function workspaceDiff(dir, { baseRef = 'HEAD', store = null, maxPatchBytes = 32768, tree = null, paths = null } = {}) {
   const root = realpath(dir)
   const finalTree = tree || writeWorktreeTree(root)
+  const emptyResult = {
+    tree: finalTree,
+    hasChanges: false,
+    changedFiles: [],
+    addedFiles: [],
+    deletedFiles: [],
+    stat: '',
+    patch: '',
+    patchTruncated: false
+  }
+  if (baseRef === finalTree) return emptyResult
+  if (Array.isArray(paths) && paths.length === 0) return emptyResult
   const extraEnv = {}
   if (store) {
     const storeObjects = join(realpath(store), 'snapshots.git', 'objects')
@@ -234,8 +246,13 @@ export function workspaceDiff(dir, { baseRef = 'HEAD', store = null, maxPatchByt
       extraEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = formatAlternateObjects(storeObjects)
     }
   }
+  const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin'
+  const pathArgs = Array.isArray(paths)
+    ? ['--', ...(caseInsensitive ? paths.map(p => `:(icase,literal)${p}`) : paths)]
+    : []
+  if (Array.isArray(paths) && !caseInsensitive) extraEnv.GIT_LITERAL_PATHSPECS = '1'
   const diffFlags = ['--no-ext-diff', '--no-color', '--no-renames']
-  const statusRaw = git(root, ['diff', ...diffFlags, '--name-status', '-z', baseRef, finalTree], undefined, undefined, extraEnv)
+  const statusRaw = git(root, ['diff', ...diffFlags, '--name-status', '-z', baseRef, finalTree, ...pathArgs], undefined, undefined, extraEnv)
   const tokens = statusRaw.split('\0').filter(Boolean)
   const changedFiles = []
   const addedFiles = []
@@ -247,8 +264,8 @@ export function workspaceDiff(dir, { baseRef = 'HEAD', store = null, maxPatchByt
     else if (code === 'D') deletedFiles.push(file)
     else changedFiles.push(file)
   }
-  const stat = git(root, ['diff', ...diffFlags, '--stat', baseRef, finalTree], undefined, undefined, extraEnv).trimEnd()
-  const patchResult = gitDiffPatchBounded(root, ['diff', ...diffFlags, baseRef, finalTree], maxPatchBytes, extraEnv)
+  const stat = git(root, ['diff', ...diffFlags, '--stat', baseRef, finalTree, ...pathArgs], undefined, undefined, extraEnv).trimEnd()
+  const patchResult = gitDiffPatchBounded(root, ['diff', ...diffFlags, baseRef, finalTree, ...pathArgs], maxPatchBytes, extraEnv)
   return {
     tree: finalTree,
     hasChanges: Boolean(changedFiles.length || addedFiles.length || deletedFiles.length),
