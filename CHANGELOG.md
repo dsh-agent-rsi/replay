@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Replaced `git clone --branch <s-64hex-seq>` in `restore()` with `git init` + `git fetch` (via `file://` URL) + `git checkout -B replay FETCH_HEAD` (removing `FETCH_HEAD` afterward) and persisted `core.longpaths=true` in newly created bare snapshot stores and restored checkouts. Eliminates ~85 characters of Git ref/lockfile path overhead (`refs/remotes/origin/s-<64hex>-<seq>.lock`) to prevent Windows `update_ref failed` errors on deep output/archive directories.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

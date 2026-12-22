@@ -1427,6 +1427,77 @@ test('regression: ~/, workspace-root/change, computeWindowOverlaps, root/ancesto
   }
 })
 
+test('restore avoids long snapshot remote refs, persists core.longpaths, handles spaces/deep paths, and preserves existing targets on EEXIST', async () => {
+  const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { capture, restore, workspaceDiff } = await import('./snapshots.mjs')
+
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
+  const runGit = (cwd, args) => spawnSync('git', [
+    '-c', 'core.autocrlf=false',
+    '-c', 'core.hooksPath=',
+    '-c', 'core.longpaths=true',
+    '-c', 'commit.gpgSign=false',
+    '-c', 'user.name=Test',
+    '-c', 'user.email=test@localhost',
+    ...args
+  ], { cwd, encoding: 'utf8', stdio: 'pipe', env: cleanEnv })
+
+  const base = mkdtempSync(join(tmpdir(), 'replay-longpath-'))
+  try {
+    const src = join(base, 'src')
+    const store = join(base, 'store with space')
+    mkdirSync(src)
+    assert.equal(runGit(src, ['init', '-q']).status, 0)
+    writeFileSync(join(src, 'a.txt'), 'v1\n')
+    assert.equal(runGit(src, ['add', 'a.txt']).status, 0)
+    assert.equal(runGit(src, ['commit', '-q', '-m', 'init']).status, 0)
+
+    const header = { id: 'sess-longpath', createdAt: 1, cwd: src }
+    const event = { seq: 7, type: 'step/end', data: { turn: 1, step: 1 } }
+    const snap = capture(store, header, event)
+
+    const bareLongpaths = runGit(store, ['--git-dir=' + join(store, 'snapshots.git'), 'config', '--local', '--bool', 'core.longpaths'])
+    assert.equal(bareLongpaths.status, 0)
+    assert.equal(bareLongpaths.stdout.trim(), 'true')
+
+    // Deep parent (>160 chars) where old refs/remotes/origin/s-<64hex>-7.lock would exceed Windows MAX_PATH (260).
+    let deepParent = base
+    for (let i = 0; i < 6; i++) deepParent = join(deepParent, `segment-${i}-0123456789abcdef`)
+    mkdirSync(deepParent, { recursive: true })
+    const out = join(deepParent, 'arm')
+    assert.ok(out.length > 160, `expected deep path > 160 chars, got ${out.length}`)
+
+    const restored = restore(store, header, event, out)
+    assert.equal(restored.commit, snap.commit)
+    assert.equal(runGit(out, ['rev-parse', 'HEAD']).stdout.trim(), snap.commit)
+    assert.equal(readFileSync(join(out, 'a.txt'), 'utf8'), 'v1\n')
+
+    const refs = runGit(out, ['for-each-ref', '--format=%(refname)']).stdout.trim().split(/\r?\n/).filter(Boolean)
+    assert.deepEqual(refs, ['refs/heads/replay'])
+    assert.equal(runGit(out, ['remote']).stdout.trim(), '')
+    assert.equal(runGit(out, ['config', '--local', '--bool', 'core.longpaths']).stdout.trim(), 'true')
+    assert.equal(existsSync(join(out, '.git', 'FETCH_HEAD')), false)
+
+    // Existing target directory must fail with EEXIST without deleting its contents.
+    const existing = join(base, 'existing-dir')
+    mkdirSync(existing)
+    const sentinel = join(existing, 'keep.txt')
+    writeFileSync(sentinel, 'do-not-delete\n')
+    assert.throws(() => restore(store, header, event, existing), err => err && err.code === 'EEXIST')
+    assert.equal(readFileSync(sentinel, 'utf8'), 'do-not-delete\n')
+
+    // workspaceDiff against restored checkout remains accurate.
+    writeFileSync(join(out, 'a.txt'), 'v2\n')
+    const diff = workspaceDiff(out, { baseRef: snap.tree, store })
+    assert.equal(diff.hasChanges, true)
+    assert.deepEqual(diff.changedFiles, ['a.txt'])
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
 
 
 

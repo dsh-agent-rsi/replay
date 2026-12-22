@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 function gitEnv(index, extraEnv = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
@@ -178,7 +179,10 @@ export function capture(store, header, event) {
   mkdirSync(store, { recursive: true })
   outside(root, realpath(store))
   const db = join(store, 'snapshots.git')
-  if (!existsSync(db)) git(root, ['init', '--bare', '--quiet', db])
+  if (!existsSync(db)) {
+    git(root, ['init', '--bare', '--quiet', db])
+    git(root, ['--git-dir=' + db, 'config', 'core.longpaths', 'true'])
+  }
   const name = key(header, event.seq)
   const isolated = (args, input) => git(root, ['--git-dir=' + db, '--work-tree=' + root, ...args], input)
   const { trackedFiles, untrackedFiles } = collectWorktreePaths(root)
@@ -218,9 +222,21 @@ export function restore(store, header, event, out) {
   if (existsSync(header.cwd)) outside(realpath(header.cwd), target)
   outside(realpath(store), target)
   mkdirSync(target) // Refuse to write to any existing directory.
-  git(store, ['clone', '--quiet', '--no-local', '--single-branch', '--branch', name, '--', db, target])
-  git(target, ['remote', 'remove', 'origin'])
-  if (git(target, ['rev-parse', 'HEAD']).trim() !== info.commit) throw new Error('Clone mismatch')
+  try {
+    git(target, ['init', '--quiet'])
+    git(target, ['config', 'core.longpaths', 'true'])
+    git(target, ['fetch', '--quiet', '--no-tags', '--', pathToFileURL(realpath(db)).href, `refs/heads/${name}`])
+    git(target, ['checkout', '--quiet', '-B', 'replay', 'FETCH_HEAD'])
+    rmSync(join(target, '.git', 'FETCH_HEAD'), { force: true })
+    if (git(target, ['rev-parse', 'HEAD']).trim() !== info.commit) throw new Error('Clone mismatch')
+  } catch (err) {
+    try {
+      rmSync(target, { recursive: true, force: true, maxRetries: 3 })
+    } catch {
+      // Preserve the original restore error if cleanup hits Windows EBUSY/EPERM.
+    }
+    throw err
+  }
   return info
 }
 
