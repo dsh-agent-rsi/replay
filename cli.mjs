@@ -441,6 +441,7 @@ function runRecord(options) {
     const finished = Date.now()
     return {
       schemaVersion: 1,
+      producer: 'dsh-agent-rsi/replay',
       engineVersion: pkg.version,
       action: 'record',
       id: sessionId,
@@ -556,6 +557,7 @@ function runCompare(options) {
   const first = arms[0].result
   return {
     schemaVersion: 1,
+    producer: 'dsh-agent-rsi/replay',
     engineVersion: pkg.version,
     action: 'compare',
     parent: options.id,
@@ -592,7 +594,7 @@ export function invoke(rawInput) {
     const target = resolve(options.out)
     const patch = buildPatch('recorder', { action: 'recorder', store, root }, Boolean(options.account))
     writeFileSync(target, JSON.stringify(patch, null, 2), { flag: 'wx', encoding: 'utf8' })
-    return { schemaVersion: 1, action: 'recorder', patch: target, store, root }
+    return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'recorder', patch: target, store, root }
   }
 
   if (action === 'compare') return runCompare(options)
@@ -640,7 +642,7 @@ if (isMain) {
       console.log(JSON.stringify(result))
     }
   } catch (error) {
-    console.log(JSON.stringify({ schemaVersion: 1, error: { message: error.message } }))
+    console.log(JSON.stringify({ schemaVersion: 1, producer: 'dsh-agent-rsi/replay', error: { message: error.message } }))
     process.exitCode = 1
   }
 }

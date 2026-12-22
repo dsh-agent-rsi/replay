@@ -30,10 +30,10 @@ printf '{"action":"replay","id":"%s","event":0,"count":3}\n' "$ID" | node cli.mj
 
 ## 响应格式
 
-成功响应均包含 `schemaVersion: 1` 及原始 `action`。单事件窗口示例（合成数据）：
+成功响应均包含 `schemaVersion: 1`、`producer: "dsh-agent-rsi/replay"` 及原始 `action`。单事件窗口示例（合成数据）：
 
 ```json
-{"schemaVersion":1,"action":"replay","id":"session-example","count":8,"at":3,"mode":"history","modelCalls":0,"from":3,"unit":"event","returned":1,"requested":1,"partial":false,"eventsRead":1,"events":[{"seq":3,"type":"step/end","turn":1,"step":1}]}
+{"schemaVersion":1,"producer":"dsh-agent-rsi/replay","action":"replay","id":"session-example","count":8,"at":3,"mode":"history","modelCalls":0,"from":3,"unit":"event","returned":1,"requested":1,"partial":false,"eventsRead":1,"events":[{"seq":3,"type":"step/end","turn":1,"step":1}]}
 ```
 
 - `record` 返回 `id`、`store`、`root`、`status`、`reason`、`finalText`、`checkpoints`、`missingCheckpoints`、`engineVersion`、`startedAt`、`finishedAt` 及 `timing`（`{ totalMs }`）。
@@ -44,4 +44,4 @@ printf '{"action":"replay","id":"%s","event":0,"count":3}\n' "$ID" | node cli.mj
 - `compare` 返回 `engineVersion`、`parent`、`at`、`boundary`、`turn`、`step`、`store`、可选 `out`、可选 `repeats`、`notRestored`、`startedAt`、`finishedAt`、`timing`（`{ forkMs, runMs, diffMs, totalMs }`）、`arms`（每组包含 `name`、可选 `group`/`repeat`、`variant`、完整 `run` 字段以及相对不可变快照的 `workspaceDiff`）和 `comparison`（`baseline` 名称、各变体臂的 `deltas`（含 `sameStatus`、`sameFinalText`、`sameWorkspace`、指标/Token 差值、文件集合、`filesDifferent` 与组间 `crossDiff`），以及重复实验时的分组 `stability`）。
 - `usage.inputTokens` 不含缓存读写；`cacheReadTokens`、`cacheWriteTokens`、`outputTokens` 和 `reasoningTokens` 为独立字段。缺失计数或含未完成重试时为 `null`。切勿盲目将 `reasoningTokens` 累加到 `outputTokens`。
 
-退出码为 0 表示正常返回结果。对 `run` 及 `compare` 各臂应分别处理 `completed`、`step_limit` 与 `incomplete`，且只有任务级断言才能证明成功。输入非法或调用失败时 CLI 以非零退出并在标准输出返回 `{"schemaVersion":1,"error":{"message":"..."}}`。v1 协议内后续可能新增响应字段。
+退出码为 0 表示正常返回结果。对 `run` 及 `compare` 各臂应分别处理 `completed`、`step_limit` 与 `incomplete`，且只有任务级断言才能证明成功。输入非法或调用失败时 CLI 以非零退出并在标准输出返回 `{"schemaVersion":1,"producer":"dsh-agent-rsi/replay","error":{"message":"..."}}`。v1 协议内后续可能新增响应字段。

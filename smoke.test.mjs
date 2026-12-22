@@ -103,6 +103,7 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     // 1. Seed a synthetic session via explicit recorder patch
     const recPatchInfo = runCliJson(['recorder', '--store', store, '--out', recordPatch], { cwd: sb.source, env })
     assert.equal(recPatchInfo.schemaVersion, 1)
+    assert.equal(recPatchInfo.producer, 'dsh-agent-rsi/replay')
     assert.equal(recPatchInfo.action, 'recorder')
     assert.equal(recPatchInfo.patch, recordPatch)
 
@@ -139,6 +140,7 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     // Zero-config record (no --store, no DSH_REPLAY_STORE, no manual --patch)
     const recorded = runCliJson(['record', 'Check the first version'], { cwd: sb.source, env })
     assert.equal(recorded.schemaVersion, 1)
+    assert.equal(recorded.producer, 'dsh-agent-rsi/replay')
     assert.equal(recorded.action, 'record')
     assert.equal(recorded.status, 'completed')
     assert.equal(recorded.finalText, 'observed first')
@@ -205,6 +207,7 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
       '--name', 'upper', '--inject', 'UPPERCASE'
     ], { cwd: sb.root, env })
     assert.equal(cmp2.schemaVersion, 1)
+    assert.equal(cmp2.producer, 'dsh-agent-rsi/replay')
     assert.equal(cmp2.action, 'compare')
     assert.match(cmp2.engineVersion, /^\d+\.\d+\.\d+/)
     assert.ok(Date.parse(cmp2.startedAt) <= Date.parse(cmp2.finishedAt))
@@ -429,6 +432,7 @@ test('packed tarball works both via standalone npm install (dsh-replay) and via 
       input: JSON.stringify({ action: 'replay', id: sessionEv.sessionId, turn: 1, store: ambientStore })
     })
     assert.equal(probe.schemaVersion, 1)
+    assert.equal(probe.producer, 'dsh-agent-rsi/replay')
     assert.ok(probe.events.some(e => e.type === 'step/end' && e.hasSnapshot === true))
   } finally {
     sb.cleanup()

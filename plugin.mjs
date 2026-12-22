@@ -99,7 +99,7 @@ export function apply(ctx, cfg) {
   const exit = ctx.get('appExit')
   if (!exit || !['fork', 'inspect', 'replay', 'run', 'drive'].includes(cfg.action)) throw new Error('Use the one-shot headless profile')
   void query(ctx, cfg).then(result => {
-    console.log(JSON.stringify({ schemaVersion: 1, action: cfg.action === 'drive' ? 'run' : cfg.action, ...result }))
+    console.log(JSON.stringify({ schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: cfg.action === 'drive' ? 'run' : cfg.action, ...result }))
     exit(0)
   }, err => {
     console.error(JSON.stringify({ error: err.message }))

@@ -30,10 +30,10 @@ printf '{"action":"replay","id":"%s","event":0,"count":3}\n' "$ID" | node cli.mj
 
 ## Responses
 
-Successful requests contain `schemaVersion: 1` and the original action. Example of a one-event window with synthetic data:
+Successful requests contain `schemaVersion: 1`, `producer: "dsh-agent-rsi/replay"`, and the original action. Example of a one-event window with synthetic data:
 
 ```json
-{"schemaVersion":1,"action":"replay","id":"session-example","count":8,"at":3,"mode":"history","modelCalls":0,"from":3,"unit":"event","returned":1,"requested":1,"partial":false,"eventsRead":1,"events":[{"seq":3,"type":"step/end","turn":1,"step":1}]}
+{"schemaVersion":1,"producer":"dsh-agent-rsi/replay","action":"replay","id":"session-example","count":8,"at":3,"mode":"history","modelCalls":0,"from":3,"unit":"event","returned":1,"requested":1,"partial":false,"eventsRead":1,"events":[{"seq":3,"type":"step/end","turn":1,"step":1}]}
 ```
 
 - `record` returns `id`, `store`, `root`, `status`, `reason`, `finalText`, `checkpoints`, `missingCheckpoints`, `engineVersion`, `startedAt`, `finishedAt`, and `timing` (`{ totalMs }`).
@@ -44,4 +44,4 @@ Successful requests contain `schemaVersion: 1` and the original action. Example 
 - `compare` returns `engineVersion`, `parent`, `at`, `boundary`, `turn`, `step`, `store`, optional `out`, optional `repeats`, `notRestored`, `startedAt`, `finishedAt`, `timing` (`{ forkMs, runMs, diffMs, totalMs }`), `arms` (each arm's `name`, optional `group`/`repeat`, `variant`, full `run` fields, and `workspaceDiff` against the immutable snapshot), and `comparison` (`baseline` name, `deltas` for each treatment arm including `sameStatus`, `sameFinalText`, `sameWorkspace`, metric/usage deltas, file sets, `filesDifferent`, and `crossDiff`, plus optional `stability` per repeated group).
 - `usage.inputTokens` excludes cache reads and writes. `cacheReadTokens`, `cacheWriteTokens`, `outputTokens` and `reasoningTokens` are separate fields. Missing counters or incomplete attempt totals are null. Do not add reasoning to output blindly.
 
-An exit code of 0 reports a result. For `run` and `compare` arms, handle `completed`, `step_limit` and `incomplete` separately. Only a task-specific assertion establishes success. On invalid input or invocation failure the Node CLI exits nonzero and reports `{"schemaVersion":1,"error":{"message":"..."}}`. Additional response fields may appear within v1.
+An exit code of 0 reports a result. For `run` and `compare` arms, handle `completed`, `step_limit` and `incomplete` separately. Only a task-specific assertion establishes success. On invalid input or invocation failure the Node CLI exits nonzero and reports `{"schemaVersion":1,"producer":"dsh-agent-rsi/replay","error":{"message":"..."}}`. Additional response fields may appear within v1.

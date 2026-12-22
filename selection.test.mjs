@@ -13,6 +13,7 @@ test('invalid CLI requests produce one versioned JSON error and a nonzero exit',
     assert.equal(result.status, 1)
     const body = JSON.parse(result.stdout)
     assert.equal(body.schemaVersion, 1)
+    assert.equal(body.producer, 'dsh-agent-rsi/replay')
     assert.equal(typeof body.error.message, 'string')
   }
 })
