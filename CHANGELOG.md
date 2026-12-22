@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `--max-tree-steps N` (`maxTreeSteps` on `run`, `compare`, and per-arm `variants[]`) enforcing a combined root + in-process local subagent step budget via synchronous slot reservation in `agent/pre-step` (recording `limitScope: "tree"` when triggered).
 - Offline `inspect --tree` (and auto-attach when non-inherited root events contain `subagent/catalog`), respecting `--event N` and skipping fork-inherited prefixes on both root and descendants.
 - `comparison.deltas[].treeDelta` (including `subagentCountDelta` and 5-field `usageDelta`) when either arm carries `tree` metrics.
+- Isolated subagent turn-start replay: `record` captures subagent `step/start, step 1` snapshots separately under `subagentCheckpoints`, and `run`/`compare` accept preset-free subagent session IDs at turn-start boundaries (re-admitting initial `agent-message` delegation input and reporting `validity: "isolated_subagent_start"`, `sourceOrigin: "subagent"`, `sourceParent`, and `sourceDepth`).
 
 ### Fixed
 - Aligned `run`/`compare` completion waiting with `dsh headless` (`agent.whenIdle()` + `subagents?.waitForTreeWork(agent)`) so asynchronous subagents settle before the branch exits, and drained descendants safely in `finally`.

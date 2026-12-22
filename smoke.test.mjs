@@ -532,6 +532,47 @@ test('multi-agent subagent run tracks full tree accounting, DAG graph, maxTreeSt
     // Regression [P1]: branch forked AFTER a delegation must not report the parent's delegated subagent in inspect
     const delegatedRec = runCliJson(['record', 'DELEGATE_SUBAGENT'], { cwd: sb.source, env })
     assert.equal(delegatedRec.status, 'completed')
+    assert.ok(Array.isArray(delegatedRec.subagentCheckpoints) && delegatedRec.subagentCheckpoints.length >= 1)
+    const subCp = delegatedRec.subagentCheckpoints[0]
+    assert.equal(subCp.parentSession, delegatedRec.id)
+    assert.equal(subCp.depth, 1)
+    assert.equal(subCp.type, 'step/start')
+    assert.equal(subCp.step, 1)
+    assert.match(subCp.commit, /^[a-f0-9]{40}$/)
+
+    // Phase 2: isolated subagent turn-start replay & compare, plus mid-turn rejection
+    const childInspect = runCliJson(['inspect', '--id', subCp.id, '--store', delegatedRec.store], { cwd: sb.root, env })
+    assert.ok(childInspect.events.some(e => e.seq === subCp.seq && e.type === 'step/start' && e.step === 1 && e.hasSnapshot === true))
+
+    const childRun = runCliJson([
+      'run', '--id', subCp.id, '--turn', '1', '--max-steps', '3', '--store', delegatedRec.store
+    ], { cwd: sb.root, env })
+    assert.equal(childRun.status, 'completed')
+    assert.equal(childRun.validity, 'isolated_subagent_start')
+    assert.equal(childRun.sourceOrigin, 'subagent')
+    assert.equal(childRun.sourceParent, delegatedRec.id)
+    assert.equal(childRun.sourceDepth, 1)
+    assert.equal(childRun.finalText, 'worker-verified-result')
+
+    const childCmp = runCliJson([
+      'compare', '--id', subCp.id, '--turn', '1',
+      '--name', 'tagged-worker', '--system', 'PREFIX_TAG: hi',
+      '--max-steps', '3', '--store', delegatedRec.store
+    ], { cwd: sb.root, env })
+    assert.equal(childCmp.arms.length, 2)
+    assert.equal(childCmp.arms[0].validity, 'isolated_subagent_start')
+    assert.equal(childCmp.arms[1].validity, 'isolated_subagent_start')
+    assert.equal(childCmp.arms[0].finalText, 'worker-verified-result')
+    assert.equal(childCmp.arms[1].finalText, '[TAG] worker-verified-result')
+
+    const childStepEnd = childInspect.events.find(e => e.type === 'step/end')
+    assert.ok(childStepEnd)
+    const midTurnRes = runCli(['run', '--id', subCp.id, '--event', String(childStepEnd.seq), '--store', delegatedRec.store], {
+      cwd: sb.root, env
+    })
+    assert.notEqual(midTurnRes.status, 0)
+    assert.match(midTurnRes.stdout + midTurnRes.stderr, /turn-start/i)
+
     const postDelegateCp = delegatedRec.checkpoints.filter(c => c.type === 'step/end').at(-1)
     assert.ok(postDelegateCp)
     const postBranch = runCliJson([
@@ -555,7 +596,7 @@ test('multi-agent subagent run tracks full tree accounting, DAG graph, maxTreeSt
     assert.equal(capped.limitScope, 'tree')
     assert.ok(capped.tree.steps <= 2)
 
-    // 4. compare single-agent baseline vs multi-agent treatment emits treeDelta and pipes cleanly into dsh-eval
+    // 4. compare single-agent baseline vs multi-agent treatment emits treeDelta and pipes cleanly into dsh-eval and dsh-reader
     const cmp = runCliJson([
       'compare', '--id', recorded.id, '--event', String(step1End.seq),
       '--name', 'delegated', '--inject', 'DELEGATE_SUBAGENT',
@@ -564,6 +605,18 @@ test('multi-agent subagent run tracks full tree accounting, DAG graph, maxTreeSt
     assert.equal(cmp.comparison.deltas[0].treeDelta.subagentCountDelta, 1)
     assert.ok(cmp.comparison.deltas[0].treeDelta.stepsDelta > 0)
     assert.ok(cmp.comparison.deltas[0].treeDelta.usageDelta.outputTokens > 0)
+
+    const readerCli = resolve(repoDir, '..', 'reader', 'bin', 'cli.mjs')
+    if (existsSync(readerCli)) {
+      const rHtml = spawnSync(process.execPath, [readerCli, '--format', 'html'], { input: JSON.stringify(cmp), encoding: 'utf8' })
+      assert.equal(rHtml.status, 0, rHtml.stderr)
+      assert.ok(rHtml.stdout.includes('Full-Tree Metrics &amp; Deltas'))
+      assert.ok(rHtml.stdout.includes('Execution DAG: delegated'))
+      const rMd = spawnSync(process.execPath, [readerCli, '--format', 'md'], { input: JSON.stringify(cmp), encoding: 'utf8' })
+      assert.equal(rMd.status, 0, rMd.stderr)
+      assert.ok(rMd.stdout.includes('## Full-Tree Metrics & Deltas'))
+      assert.ok(rMd.stdout.includes('Execution DAG: delegated'))
+    }
 
     const evalCli = resolve(repoDir, '..', 'eval', 'cli.mjs')
     if (existsSync(evalCli)) {
@@ -591,6 +644,15 @@ test('multi-agent subagent run tracks full tree accounting, DAG graph, maxTreeSt
       assert.equal(evalBody.verdict.status, 'pass')
       assert.equal(evalBody.comparisons[0].resourceDeltas.subagentCount, 1)
       assert.ok(evalBody.comparisons[0].resourceDeltas.tree.usage.outputTokens > 0)
+
+      if (existsSync(readerCli)) {
+        const erHtml = spawnSync(process.execPath, [readerCli, '--format', 'html'], { input: JSON.stringify(evalBody), encoding: 'utf8' })
+        assert.equal(erHtml.status, 0, erHtml.stderr)
+        assert.ok(erHtml.stdout.includes('Full-Tree Resource Deltas (treatment - baseline)'))
+        const erMd = spawnSync(process.execPath, [readerCli, '--format', 'md'], { input: JSON.stringify(evalBody), encoding: 'utf8' })
+        assert.equal(erMd.status, 0, erMd.stderr)
+        assert.ok(erMd.stdout.includes('## Full-Tree Resource Deltas (treatment - baseline)'))
+      }
     }
   } finally {
     sb.cleanup()

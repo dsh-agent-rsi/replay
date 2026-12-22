@@ -444,6 +444,7 @@ function runRecord(options) {
     if (child.stderr) process.stderr.write(child.stderr)
 
     const checkpoints = []
+    const subagentCheckpoints = []
     const missingCheckpoints = []
     for (const line of (child.stderr || '').split(/\r?\n/)) {
       let parsed
@@ -451,8 +452,13 @@ function runRecord(options) {
       if (parsed?.replay === 'captured') {
         const { replay: _, id: _id, ...point } = parsed
         checkpoints.push(point)
+      } else if (parsed?.replay === 'subagent_captured') {
+        const { replay: _, ...point } = parsed
+        subagentCheckpoints.push(point)
       } else if (parsed?.replay === 'missing') {
         missingCheckpoints.push({ seq: parsed.seq, error: parsed.error })
+      } else if (parsed?.replay === 'subagent_missing') {
+        missingCheckpoints.push({ id: parsed.id, seq: parsed.seq, error: parsed.error })
       }
     }
 
@@ -493,6 +499,7 @@ function runRecord(options) {
       reason,
       finalText,
       checkpoints,
+      ...(subagentCheckpoints.length && { subagentCheckpoints }),
       missingCheckpoints,
       startedAt: new Date(started).toISOString(),
       finishedAt: new Date(finished).toISOString(),

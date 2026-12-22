@@ -3,7 +3,7 @@ import { originalPrompt } from './selection.mjs'
 import { captureWorktreeTree, samePath } from './snapshots.mjs'
 import { buildRunTreeArtifacts, collectCatalogChildren, deriveChildStatus, nullUsage, summarizeEvents } from './tree.mjs'
 
-function buildInput(history, at, rerun, variant) {
+function buildInput(history, at, rerun, variant, { allowAgentMessage = false } = {}) {
   if (variant?.prompt) {
     return {
       replayMode: 'replaced_prompt',
@@ -12,7 +12,7 @@ function buildInput(history, at, rerun, variant) {
   }
   if (variant?.inject) {
     if (rerun) {
-      const baseText = originalPrompt(history, at).map(part => part.text).join('\n')
+      const baseText = originalPrompt(history, at, { allowAgentMessage }).map(part => part.text).join('\n')
       return {
         replayMode: 'injected_prompt',
         input: { source: { kind: 'user' }, content: [{ type: 'text', text: `${baseText}\n\n${variant.inject}` }] }
@@ -28,7 +28,7 @@ function buildInput(history, at, rerun, variant) {
   return {
     replayMode: rerun ? 'original_user_input' : 'after_step',
     input: rerun
-      ? { source: { kind: 'user' }, content: originalPrompt(history, at) }
+      ? { source: { kind: 'user' }, content: originalPrompt(history, at, { allowAgentMessage }) }
       : { source: { kind: 'runtime-context', form: 'snapshot', sections: [] }, content: [] }
   }
 }
@@ -52,7 +52,9 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
   const history = await source.readEvents(0, source.persistedEventCount)
   if (history[at]?.type !== boundary) throw new Error('Source checkpoint changed')
   const rerun = boundary === 'step/start'
-  const { input, replayMode } = buildInput(history, at, rerun, variant)
+  const { input, replayMode } = buildInput(history, at, rerun, variant, {
+    allowAgentMessage: branch.sourceOrigin === 'subagent'
+  })
   const started = Date.now()
   let reservedRootSteps = 0, reservedTreeSteps = 0, rootLimited = false, treeLimited = false
   const agents = ctx.get('agents')
@@ -347,7 +349,7 @@ export async function drive(ctx, { branch, maxSteps, maxTreeSteps = null, varian
       durationMs: Date.now() - started,
       model: agent.model.current(),
       finalText: rootSummary.lastAssistantMessage?.data.message.content.filter(b => b.type === 'text').map(b => b.text).join('\n') ?? '',
-      validity: 'conditional_new_turn',
+      validity: branch.sourceOrigin === 'subagent' ? 'isolated_subagent_start' : 'conditional_new_turn',
       scope: 'root_agent',
       subagents,
       tree,

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { plan, select } from './selection.mjs'
+import { originalPrompt, plan, select } from './selection.mjs'
 import { project } from './plugin.mjs'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -959,6 +959,57 @@ test('tree helpers enforce null propagation, skip inherited fork prefixes, detec
     subagentCountDelta: 1,
     usageDelta: { inputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, reasoningTokens: 2 }
   })
+})
+
+test('originalPrompt and plan support allowAgentMessage only when explicitly enabled', () => {
+  const subLog = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'step/start', data: { turn: 1, step: 1 } },
+    { seq: 2, type: 'user/message', data: { source: { kind: 'agent-message', form: 'relay', senderSessionId: 'root-1' }, content: [{ type: 'text', text: 'do work' }] } },
+    { seq: 3, type: 'step/end', data: { turn: 1, step: 1 } },
+    { seq: 4, type: 'turn/end', data: { turn: 1 } }
+  ]
+  assert.throws(() => originalPrompt(subLog, 1), /text-only/)
+  assert.throws(() => plan(subLog, { action: 'run', turn: 1 }), /text-only/)
+  assert.deepEqual(originalPrompt(subLog, 1, { allowAgentMessage: true }), [{ type: 'text', text: 'do work' }])
+  assert.equal(plan(subLog, { action: 'run', turn: 1, allowAgentMessage: true }).at, 1)
+
+  const nonTextAgent = [
+    subLog[0],
+    subLog[1],
+    { seq: 2, type: 'user/message', data: { source: { kind: 'agent-message' }, content: [{ type: 'image' }] } },
+    subLog[3],
+    subLog[4]
+  ]
+  assert.throws(() => originalPrompt(nonTextAgent, 1, { allowAgentMessage: true }), /text-only/)
+
+  const twoAgentMsgs = [
+    subLog[0],
+    subLog[1],
+    subLog[2],
+    { seq: 3, type: 'user/message', data: { source: { kind: 'agent-message' }, content: [{ type: 'text', text: 'second' }] } },
+    { seq: 4, type: 'step/end', data: { turn: 1, step: 1 } },
+    { seq: 5, type: 'turn/end', data: { turn: 1 } }
+  ]
+  assert.throws(() => originalPrompt(twoAgentMsgs, 1, { allowAgentMessage: true }), /text-only/)
+
+  const multiStepSubLog = [
+    subLog[0],
+    subLog[1],
+    subLog[2],
+    subLog[3],
+    { seq: 4, type: 'step/start', data: { turn: 1, step: 2 } },
+    { seq: 5, type: 'step/end', data: { turn: 1, step: 2 } },
+    { seq: 6, type: 'turn/end', data: { turn: 1 } }
+  ]
+  assert.throws(
+    () => plan(multiStepSubLog, { action: 'run', at: 4, allowAgentMessage: true, turnStartOnly: true }),
+    /turn-start/i
+  )
+  assert.throws(
+    () => plan(multiStepSubLog, { action: 'run', at: 3, allowAgentMessage: true, turnStartOnly: true }),
+    /turn-start/i
+  )
 })
 
 

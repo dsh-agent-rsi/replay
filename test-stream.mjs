@@ -63,7 +63,8 @@ export function apply(ctx) {
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
         return
       }
-      const text = 'worker-verified-result'
+      let text = 'worker-verified-result'
+      if (allSystemText.includes('PREFIX_TAG:')) text = '[TAG] ' + text
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text }
       yield { type: 'block-end', index: 0, block: { type: 'text', text } }

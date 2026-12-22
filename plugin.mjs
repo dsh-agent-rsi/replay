@@ -45,11 +45,15 @@ async function query(ctx, cfg) {
     const unit = cfg.turn == null ? 'event' : 'turn'
     const returned = unit === 'event' ? range.length : range.filter(e => e.type === 'turn/end').length
     const store = resolveSessionStore(cfg, data.header, true)
-    const inherited = Number.isSafeInteger(data.inheritedEventCount) && data.inheritedEventCount > 0
-      ? data.inheritedEventCount : 0
-    const own = range.slice(inherited)
-    const includeTree = !replay && (Boolean(cfg.tree) || own.some(e => e.type === 'subagent/catalog'))
-    const treeData = includeTree ? await collectOfflineTree(ctx.sessionData, cfg.id, own) : null
+    let treeData = null
+    if (!replay) {
+      const inherited = Number.isSafeInteger(data.inheritedEventCount) && data.inheritedEventCount > 0
+        ? data.inheritedEventCount : 0
+      const own = range.slice(inherited)
+      if (cfg.tree || own.some(e => e.type === 'subagent/catalog')) {
+        treeData = await collectOfflineTree(ctx.sessionData, cfg.id, range, { fromSeq: inherited })
+      }
+    }
     return {
       id: cfg.id, count, at: range.at(-1)?.seq ?? null,
       ...(store && { store }),
@@ -67,9 +71,10 @@ async function query(ctx, cfg) {
   const store = resolveSessionStore(cfg, data.header, false)
   const out = cfg.out || defaultOut(cfg.id)
   if (!out || !store) throw new Error('Missing workspace paths')
-  if (cfg.action === 'run' && (data.header.origin === 'subagent' || data.header.delegationDepth > 0 || data.header.agentPreset))
-    throw new Error('Only root headless sessions without a preset can run')
-  const point = plan(events, cfg)
+  const isSubagent = data.header.origin === 'subagent' || (data.header.delegationDepth ?? 0) > 0
+  if (cfg.action === 'run' && data.header.agentPreset)
+    throw new Error('Only sessions without an agentPreset can run')
+  const point = plan(events, { ...cfg, allowAgentMessage: isSubagent, turnStartOnly: isSubagent })
   const { at } = point
   const snapshot = restore(store, data.header, events[at], out)
   const id = 'session-' + randomUUID()
@@ -79,8 +84,15 @@ async function query(ctx, cfg) {
   } finally { await child.close() }
   const check = await ctx.sessionData.open(id, { mode: 'read' })
   if (check.inheritedEventCount !== at + 1 || check.header.cwd !== out) throw new Error('Child session mismatch')
-  return { id, parent: cfg.id, ...point, cwd: out, store, inherited: check.inheritedEventCount,
-    snapshot, notRestored: NOT_RESTORED, modelCalls: 0, status: 'forked' }
+  return {
+    id, parent: cfg.id, ...point, cwd: out, store, inherited: check.inheritedEventCount,
+    snapshot, notRestored: NOT_RESTORED, modelCalls: 0, status: 'forked',
+    ...(isSubagent && {
+      sourceOrigin: 'subagent',
+      ...(data.header.parentSession && { sourceParent: data.header.parentSession }),
+      sourceDepth: data.header.delegationDepth ?? 1
+    })
+  }
 }
 
 export function apply(ctx, cfg) {
@@ -92,13 +104,30 @@ export function apply(ctx, cfg) {
   }
   if (cfg.action === 'recorder') {
     ctx.on('session/event', (session, event) => {
-      if (!(event.type === 'step/end' || (event.type === 'step/start' && event.data.step === 1)) || !session.header.cwd ||
-          !samePath(session.header.cwd, cfg.root) || session.header.delegationDepth > 0) return
+      if (!session.header.cwd || !samePath(session.header.cwd, cfg.root)) return
+      const isSubagent = session.header.origin === 'subagent' || (session.header.delegationDepth ?? 0) > 0
+      const isTurnStart = event.type === 'step/start' && event.data.step === 1
+      if (isSubagent ? !isTurnStart : !(event.type === 'step/end' || isTurnStart)) return
       try {
         const point = capture(cfg.store, session.header, event)
-        console.error(JSON.stringify({ replay: 'captured', id: session.id, ...point }))
+        if (isSubagent) {
+          console.error(JSON.stringify({
+            replay: 'subagent_captured',
+            id: session.id,
+            parentSession: session.header.parentSession ?? null,
+            depth: session.header.delegationDepth ?? 1,
+            ...point
+          }))
+        } else {
+          console.error(JSON.stringify({ replay: 'captured', id: session.id, ...point }))
+        }
       } catch (err) {
-        console.error(JSON.stringify({ replay: 'missing', seq: event.seq, error: err.message }))
+        console.error(JSON.stringify({
+          replay: isSubagent ? 'subagent_missing' : 'missing',
+          ...(isSubagent && { id: session.id }),
+          seq: event.seq,
+          error: err.message
+        }))
       }
     })
     return
