@@ -1192,10 +1192,16 @@ test('workspaceDiff supports literal path filtering (including brackets) and emp
 
   const dir = mkdtempSync(join(tmpdir(), 'replay-pathdiff-'))
   try {
-    const git = args => spawnSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+    const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
+    const git = args => spawnSync('git', [
+      '-c', 'core.autocrlf=false',
+      '-c', 'core.hooksPath=',
+      '-c', 'commit.gpgSign=false',
+      '-c', 'user.name=Test',
+      '-c', 'user.email=test@localhost',
+      ...args
+    ], { cwd: dir, encoding: 'utf8', stdio: 'pipe', env: cleanEnv })
     assert.equal(git(['init', '-q']).status, 0)
-    assert.equal(git(['config', 'user.email', 'test@localhost']).status, 0)
-    assert.equal(git(['config', 'user.name', 'Test']).status, 0)
     writeFileSync(join(dir, 'a.txt'), 'a1\n')
     writeFileSync(join(dir, 'b.txt'), 'b1\n')
     writeFileSync(join(dir, '[id].txt'), 'id1\n')
@@ -1226,7 +1232,7 @@ test('workspaceDiff supports literal path filtering (including brackets) and emp
 })
 
 test('regression: ~/, workspace-root/change, computeWindowOverlaps, root/ancestor writes, and path_filtered pipeline', async () => {
-  const { mkdtempSync, realpathSync, symlinkSync, writeFileSync, rmSync } = await import('node:fs')
+  const { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join, resolve } = await import('node:path')
   const { analyzeToolWrites, computeWindowOverlaps, normalizeWorkspacePath, resolveWorkspaceAttribution, nullUsage } = await import('./tree.mjs')
@@ -1270,11 +1276,13 @@ test('regression: ~/, workspace-root/change, computeWindowOverlaps, root/ancesto
   // Symlinked header.cwd matches realpath in workspace-root/change without false opaque
   const symParent = mkdtempSync(join(tmpdir(), 'replay-sym-'))
   try {
-    const realDir = realpathSync(symParent)
+    const realDir = join(symParent, 'real-root')
+    mkdirSync(realDir)
+    const canonicalRealDir = (realpathSync.native ?? realpathSync)(realDir)
     const linkPath = join(symParent, 'link-root')
-    symlinkSync(realDir, linkPath)
+    symlinkSync(canonicalRealDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
     assert.equal(analyzeToolWrites([
-      { type: 'workspace-root/change', data: { cwd: realDir } },
+      { type: 'workspace-root/change', data: { cwd: canonicalRealDir } },
       { type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: 'a.js' }) } }
     ], { cwd: linkPath }).writeActivity, 'structured')
   } finally {
@@ -1382,10 +1390,16 @@ test('regression: ~/, workspace-root/change, computeWindowOverlaps, root/ancesto
   // End-to-end disjoint structured pipeline -> path_filtered real workspaceDiff
   const dir = mkdtempSync(join(tmpdir(), 'replay-e2e-attr-'))
   try {
-    const git = args => spawnSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+    const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
+    const git = args => spawnSync('git', [
+      '-c', 'core.autocrlf=false',
+      '-c', 'core.hooksPath=',
+      '-c', 'commit.gpgSign=false',
+      '-c', 'user.name=Test',
+      '-c', 'user.email=test@localhost',
+      ...args
+    ], { cwd: dir, encoding: 'utf8', stdio: 'pipe', env: cleanEnv })
     assert.equal(git(['init', '-q']).status, 0)
-    assert.equal(git(['config', 'user.email', 'test@localhost']).status, 0)
-    assert.equal(git(['config', 'user.name', 'Test']).status, 0)
     writeFileSync(join(dir, 'a.txt'), 'a1\n')
     writeFileSync(join(dir, 'b.txt'), 'b1\n')
     assert.equal(git(['add', '.']).status, 0)
