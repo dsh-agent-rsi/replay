@@ -258,7 +258,7 @@ function buildPatch(action, entryConfig, account = false) {
 
 export function parseWin32Shim(cmdPath, content) {
   const match = content.match(
-    /(?:"(?:%_prog%|(?:(?:%dp0%|%~dp0|%basedir%)[\\/])?node(?:\.exe)?)"|\bnode(?:\.exe)?)\s+"(?:%dp0%|%~dp0|%basedir%)[\\/]([^"]+\.(?:[cm]?js))"/i
+    /^(?!\s*(?:@?rem\b|::)).*?(?:"(?:%_prog%|(?:(?:%dp0%|%~dp0|%basedir%)[\\/])?node(?:\.exe)?)"|\bnode(?:\.exe)?)\s+"(?:%dp0%|%~dp0|%basedir%)[\\/]([^"]+\.(?:[cm]?js))"(?:[ \t]+%\*)?[ \t]*\r?$/im
   )
   if (!match) return null
   const rel = match[1].replaceAll('\\', '/')
@@ -269,7 +269,7 @@ export function buildWin32CmdInvocation(cmdPath, args) {
   const quote = value => {
     const s = String(value)
     if (/["\r\n\0]/.test(s)) throw new Error('Invalid Windows command argument')
-    return '"' + s.replace(/\\+$/, '$&$&').replaceAll('%', '"^%"') + '"'
+    return '"' + s.replace(/\\+(?=$|%)/g, '$&$&').replaceAll('%', '"^%"') + '"'
   }
   const cmdLine = [cmdPath, ...args].map(quote).join(' ')
   return {
@@ -287,8 +287,9 @@ function resolveWin32Candidates(bin) {
     if (withExts.length) return withExts
     return existsSync(full) ? [full] : []
   }
-  return (spawnSync('where.exe', [bin], { encoding: 'utf8', windowsHide: true }).stdout || '')
-    .split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  const res = spawnSync('where.exe', [bin], { encoding: 'utf8', windowsHide: true })
+  if (res.status !== 0 || !res.stdout) return []
+  return res.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
 }
 
 function resolveWin32Cmd(bin, args) {

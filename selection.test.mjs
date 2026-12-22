@@ -449,10 +449,21 @@ test('parseWin32Shim and buildWin32CmdInvocation handle npm shims and spaced Des
     '""C:\\Users\\arcfi\\AppData\\Local\\Programs\\DeepSeek Harness\\dsh.cmd" "headless" "--patch" "C:\\Users\\a b\\patch.yml" "replay-kit""'
   )
 
+  // REM comments, :: comments, and fixed wrapper flags must NOT match parseWin32Shim
+  assert.equal(parseWin32Shim(localCmd, 'REM node "%~dp0\\old.mjs" %*\r\n"C:\\app.exe" %*'), null)
+  assert.equal(parseWin32Shim(localCmd, ':: node "%~dp0\\old.mjs" %*\r\n"C:\\app.exe" %*'), null)
+  assert.equal(parseWin32Shim(localCmd, '@echo off\r\nnode "%~dp0\\..\\@deepseek-ai\\dsh\\lib\\bin.js" --preset fast %*'), null)
+
   const pct = buildWin32CmdInvocation(desktopCmd, ['--patch', 'C:\\tmp\\100%ok\\p.yml'])
   assert.equal(
     pct.args[3],
     '""C:\\Users\\arcfi\\AppData\\Local\\Programs\\DeepSeek Harness\\dsh.cmd" "--patch" "C:\\tmp\\100"^%"ok\\p.yml""'
+  )
+  // Backslashes immediately before % must be doubled to prevent CommandLineToArgvW quote inversion
+  const pctSlash = buildWin32CmdInvocation(desktopCmd, ['C:\\dir\\%x --injected'])
+  assert.equal(
+    pctSlash.args[3],
+    '""C:\\Users\\arcfi\\AppData\\Local\\Programs\\DeepSeek Harness\\dsh.cmd" "C:\\dir\\\\"^%"x --injected""'
   )
   assert.throws(() => buildWin32CmdInvocation(desktopCmd, ['bad"arg']), /Invalid Windows command argument/)
 })
