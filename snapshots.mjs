@@ -1,33 +1,72 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+
+function gitEnv(index, extraEnv = {}) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
+  return {
+    ...env,
+    ...extraEnv,
+    ...(index ? { GIT_INDEX_FILE: index } : {}),
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_AUTHOR_NAME: 'Replay',
+    GIT_COMMITTER_NAME: 'Replay',
+    GIT_AUTHOR_EMAIL: 'replay@localhost',
+    GIT_COMMITTER_EMAIL: 'replay@localhost'
+  }
+}
+
+const GIT_BASE_ARGS = [
+  '-c', 'core.autocrlf=false',
+  '-c', 'core.hooksPath=',
+  '-c', 'core.longpaths=true',
+  '-c', 'commit.gpgSign=false'
+]
 
 // Never borrow a caller's Git index, overlay or repository.
 function git(cwd, args, input, index, extraEnv = {}) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
-  return execFileSync('git', [
-    '-c', 'core.autocrlf=false',
-    '-c', 'core.hooksPath=',
-    '-c', 'core.longpaths=true',
-    '-c', 'commit.gpgSign=false',
-    ...args
-  ], {
+  return execFileSync('git', [...GIT_BASE_ARGS, ...args], {
     cwd, input, windowsHide: true, maxBuffer: 64 * 1024 * 1024,
     encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
-    env: {
-      ...env,
-      ...extraEnv,
-      ...(index ? { GIT_INDEX_FILE: index } : {}),
-      GIT_OPTIONAL_LOCKS: '0',
-      GIT_TERMINAL_PROMPT: '0',
-      GIT_AUTHOR_NAME: 'Replay',
-      GIT_COMMITTER_NAME: 'Replay',
-      GIT_AUTHOR_EMAIL: 'replay@localhost',
-      GIT_COMMITTER_EMAIL: 'replay@localhost'
-    }
+    env: gitEnv(index, extraEnv)
   })
+}
+
+function truncateUtf8Buffer(buf, bytesRead, maxBytes) {
+  if (bytesRead <= maxBytes) return { patch: buf.subarray(0, bytesRead).toString('utf8'), patchTruncated: false }
+  let end = maxBytes
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--
+  return { patch: buf.subarray(0, end).toString('utf8'), patchTruncated: true }
+}
+
+// Write large git diff stdout to a temp file and read only maxPatchBytes + 1 into memory
+// so arbitrarily large diffs never hit Node's maxBuffer (ENOBUFS) limit.
+function gitDiffPatchBounded(cwd, args, maxPatchBytes, extraEnv = {}) {
+  const tmpPath = join(tmpdir(), `replay-patch-${randomUUID()}.diff`)
+  let fd = null
+  try {
+    fd = openSync(tmpPath, 'w+')
+    const res = spawnSync('git', [...GIT_BASE_ARGS, ...args], {
+      cwd, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+      stdio: ['ignore', fd, 'pipe'],
+      env: gitEnv(undefined, extraEnv)
+    })
+    if (res.error) throw res.error
+    if (res.status !== 0) {
+      const errText = res.stderr ? res.stderr.toString('utf8').trim() : ''
+      throw new Error(errText || `git diff exited with ${res.status}`)
+    }
+    const readCap = Math.max(0, maxPatchBytes) + 1
+    const buf = Buffer.allocUnsafe(readCap)
+    const bytesRead = readSync(fd, buf, 0, readCap, 0)
+    return truncateUtf8Buffer(buf, bytesRead, Math.max(0, maxPatchBytes))
+  } finally {
+    if (fd !== null) closeSync(fd)
+    rmSync(tmpPath, { force: true })
+  }
 }
 
 function formatAlternateObjects(objectsDir) {
@@ -98,6 +137,15 @@ function collectWorktreePaths(root) {
   return { trackedFiles, untrackedFiles }
 }
 
+function countIgnoredEntries(root) {
+  const tokens = git(root, ['status', '--porcelain=v1', '--ignored=matching', '--no-renames', '-z']).split('\0')
+  let count = 0
+  for (const entry of tokens) {
+    if (entry.startsWith('!! ')) count++
+  }
+  return count
+}
+
 function writeWorktreeTree(root) {
   const { trackedFiles, untrackedFiles } = collectWorktreePaths(root)
   const allFiles = [...trackedFiles, ...untrackedFiles]
@@ -126,8 +174,7 @@ export function capture(store, header, event) {
   const name = key(header, event.seq)
   const isolated = (args, input) => git(root, ['--git-dir=' + db, '--work-tree=' + root, ...args], input)
   const { trackedFiles, untrackedFiles } = collectWorktreePaths(root)
-  const ignoredEntries = git(root, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'])
-    .split('\0').filter(Boolean)
+  const ignoredCount = countIgnoredEntries(root)
   const allFiles = [...trackedFiles, ...untrackedFiles]
   const files = allFiles.length ? allFiles.join('\0') + '\0' : ''
   // Use a private index for each capture, even with parallel sessions.
@@ -142,7 +189,7 @@ export function capture(store, header, event) {
   const commit = isolated(['commit-tree', tree, '-m', name]).trim()
   isolated(['update-ref', 'refs/heads/' + name, commit, ''])
   const info = { seq: event.seq, type: event.type, turn: event.data.turn, step: event.data.step,
-    commit, tree, untracked: untrackedFiles.length, ignored: ignoredEntries.length, scope: 'worktree-non-ignored' }
+    commit, tree, untracked: untrackedFiles.length, ignored: ignoredCount, scope: 'worktree-non-ignored' }
   writeFileSync(join(store, name + '.json'), JSON.stringify(info), { flag: 'wx' })
   return info
 }
@@ -169,17 +216,9 @@ export function restore(store, header, event, out) {
   return info
 }
 
-function truncatePatch(text, maxBytes) {
-  const buf = Buffer.from(text, 'utf8')
-  if (buf.length <= maxBytes) return { patch: text, patchTruncated: false }
-  let end = maxBytes
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--
-  return { patch: buf.subarray(0, end).toString('utf8'), patchTruncated: true }
-}
-
-export function workspaceDiff(dir, { baseRef = 'HEAD', store = null, maxPatchBytes = 32768 } = {}) {
+export function workspaceDiff(dir, { baseRef = 'HEAD', store = null, maxPatchBytes = 32768, tree = null } = {}) {
   const root = realpath(dir)
-  const tree = writeWorktreeTree(root)
+  const finalTree = tree || writeWorktreeTree(root)
   const extraEnv = {}
   if (store) {
     const storeObjects = join(realpath(store), 'snapshots.git', 'objects')
@@ -188,7 +227,7 @@ export function workspaceDiff(dir, { baseRef = 'HEAD', store = null, maxPatchByt
     }
   }
   const diffFlags = ['--no-ext-diff', '--no-color', '--no-renames']
-  const statusRaw = git(root, ['diff', ...diffFlags, '--name-status', '-z', baseRef, tree], undefined, undefined, extraEnv)
+  const statusRaw = git(root, ['diff', ...diffFlags, '--name-status', '-z', baseRef, finalTree], undefined, undefined, extraEnv)
   const tokens = statusRaw.split('\0').filter(Boolean)
   const changedFiles = []
   const addedFiles = []
@@ -200,22 +239,23 @@ export function workspaceDiff(dir, { baseRef = 'HEAD', store = null, maxPatchByt
     else if (code === 'D') deletedFiles.push(file)
     else changedFiles.push(file)
   }
-  const stat = git(root, ['diff', ...diffFlags, '--stat', baseRef, tree], undefined, undefined, extraEnv).trimEnd()
-  const rawPatch = git(root, ['diff', ...diffFlags, baseRef, tree], undefined, undefined, extraEnv)
+  const stat = git(root, ['diff', ...diffFlags, '--stat', baseRef, finalTree], undefined, undefined, extraEnv).trimEnd()
+  const patchResult = gitDiffPatchBounded(root, ['diff', ...diffFlags, baseRef, finalTree], maxPatchBytes, extraEnv)
   return {
+    tree: finalTree,
     hasChanges: Boolean(changedFiles.length || addedFiles.length || deletedFiles.length),
     changedFiles, addedFiles, deletedFiles,
     stat,
-    ...truncatePatch(rawPatch, maxPatchBytes)
+    ...patchResult
   }
 }
 
-export function compareWorkspaces(dirA, dirB, { maxPatchBytes = 32768 } = {}) {
+export function compareWorkspaces(dirA, dirB, { maxPatchBytes = 32768, treeA = null, treeB = null } = {}) {
   const rootA = realpath(dirA)
   const rootB = realpath(dirB)
-  const treeA = writeWorktreeTree(rootA)
-  const treeB = writeWorktreeTree(rootB)
-  if (treeA === treeB) {
+  const resolvedTreeA = treeA || writeWorktreeTree(rootA)
+  const resolvedTreeB = treeB || writeWorktreeTree(rootB)
+  if (resolvedTreeA === resolvedTreeB) {
     return {
       sameWorkspace: true,
       filesDifferent: [],
@@ -226,12 +266,12 @@ export function compareWorkspaces(dirA, dirB, { maxPatchBytes = 32768 } = {}) {
   const objectsB = resolve(rootB, git(rootB, ['rev-parse', '--git-path', 'objects']).trimEnd())
   const extraEnv = { GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjects(objectsB) }
   const diffFlags = ['--no-ext-diff', '--no-color', '--no-renames']
-  const namesRaw = git(rootA, ['diff', ...diffFlags, '--name-only', '-z', treeA, treeB], undefined, undefined, extraEnv)
+  const namesRaw = git(rootA, ['diff', ...diffFlags, '--name-only', '-z', resolvedTreeA, resolvedTreeB], undefined, undefined, extraEnv)
   const filesDifferent = namesRaw.split('\0').filter(Boolean).sort()
-  const rawPatch = git(rootA, ['diff', ...diffFlags, treeA, treeB], undefined, undefined, extraEnv)
+  const patchResult = gitDiffPatchBounded(rootA, ['diff', ...diffFlags, resolvedTreeA, resolvedTreeB], maxPatchBytes, extraEnv)
   return {
     sameWorkspace: filesDifferent.length === 0,
     filesDifferent,
-    ...truncatePatch(rawPatch, maxPatchBytes)
+    ...patchResult
   }
 }

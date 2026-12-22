@@ -36,7 +36,11 @@ export function buildComparison(arms, { compareFs = compareWorkspaces, maxPatchB
     for (const field of USAGE_FIELDS) {
       usageDelta[field] = numericDelta(baseline.result.usage?.[field], arm.result.usage?.[field])
     }
-    const workspaceComparison = compareFs(baseline.result.cwd, arm.result.cwd, { maxPatchBytes })
+    const workspaceComparison = compareFs(baseline.result.cwd, arm.result.cwd, {
+      maxPatchBytes,
+      ...(baseline.workspaceDiff?.tree && { treeA: baseline.workspaceDiff.tree }),
+      ...(arm.workspaceDiff?.tree && { treeB: arm.workspaceDiff.tree })
+    })
     return {
       name: arm.name,
       sameStatus: baseline.result.status === arm.result.status,
@@ -67,12 +71,15 @@ export function buildComparison(arms, { compareFs = compareWorkspaces, maxPatchB
   for (const [group, members] of groups) {
     if (members.length < 2) continue
     const [first, ...rest] = members
+    const firstTree = first.workspaceDiff?.tree
     stability.push({
       group,
       runs: members.length,
       allSameStatus: rest.every(m => m.result.status === first.result.status),
       allSameFinalText: rest.every(m => m.result.finalText === first.result.finalText),
-      allSameWorkspace: rest.every(m => compareFs(first.result.cwd, m.result.cwd, { maxPatchBytes }).sameWorkspace)
+      allSameWorkspace: rest.every(m => (firstTree && m.workspaceDiff?.tree)
+        ? m.workspaceDiff.tree === firstTree
+        : compareFs(first.result.cwd, m.result.cwd, { maxPatchBytes }).sameWorkspace)
     })
   }
 

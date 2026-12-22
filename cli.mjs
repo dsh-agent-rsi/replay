@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { attachWorkspaceDiffs, buildComparison } from './compare.mjs'
 import { defaultStore, gitRoot, NOT_RESTORED, outside, realpath, samePath } from './snapshots.mjs'
@@ -360,12 +360,44 @@ function resolveRepoRoot(cwd = process.cwd()) {
   return root
 }
 
-function resolveVariantPatch(variant) {
-  if (!variant?.patch) return null
-  const resolved = resolve(variant.patch)
-  if (!existsSync(resolved)) throw new Error('Variant patch file not found: ' + resolved)
-  const sha256 = createHash('sha256').update(readFileSync(resolved)).digest('hex')
-  return { path: resolved, sha256 }
+const RELATIVE_PLUGIN_NAME_RE = /(?:^|[\s,{])['"]?name['"]?\s*:\s*['"]?\.\.?[\\/]/m
+
+export function prepareFrozenPatches(variants) {
+  const map = new Map()
+  const created = []
+  const cleanup = () => {
+    for (const file of created) rmSync(file, { force: true })
+  }
+  try {
+    for (const variant of variants) {
+      if (!variant?.patch) continue
+      const resolved = resolve(variant.patch)
+      if (map.has(resolved)) continue
+      if (!existsSync(resolved)) throw new Error('Variant patch file not found: ' + resolved)
+      const bytes = readFileSync(resolved)
+      const sha256 = createHash('sha256').update(bytes).digest('hex')
+      const ext = extname(resolved) || '.yml'
+      const hasRelative = RELATIVE_PLUGIN_NAME_RE.test(bytes.toString('utf8'))
+      const frozenPath = hasRelative
+        ? join(dirname(resolved), `.dsh-replay-patch-${randomUUID()}${ext}`)
+        : join(tmpdir(), `replay-variant-patch-${randomUUID()}${ext}`)
+      writeFileSync(frozenPath, bytes, { flag: 'wx' })
+      created.push(frozenPath)
+      map.set(resolved, { originalPath: resolved, frozenPath, sha256 })
+    }
+    return { map, cleanup }
+  } catch (err) {
+    cleanup()
+    throw err
+  }
+}
+
+function validateFrozenPatch(frozen) {
+  const child = spawnDsh(['--profile', 'headless', '--dump-config', '--patch', frozen.frozenPath])
+  if (child.status !== 0) {
+    const detail = extractStderrError(child.stderr) || child.stderr?.trim() || `DSH exited with ${child.status}`
+    throw new Error(`Invalid variant patch ${frozen.originalPath}: ${detail}`)
+  }
 }
 
 function withTempPatch(patch, fn) {
@@ -468,56 +500,73 @@ function runRecord(options) {
   })
 }
 
-function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account, variant }) {
+function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account, variant, frozenPatch = null }) {
   const started = Date.now()
-  const extraPatch = resolveVariantPatch(variant)
-  const resolvedVariant = variant
-    ? { ...variant, ...(extraPatch && { patch: extraPatch.path, patchSha256: extraPatch.sha256 }) }
-    : null
+  const ownFreeze = !frozenPatch && variant?.patch ? prepareFrozenPatches([variant]) : null
+  try {
+    const activePatch = frozenPatch || (ownFreeze ? ownFreeze.map.get(resolve(variant.patch)) : null)
+    if (ownFreeze && activePatch) validateFrozenPatch(activePatch)
+    const resolvedVariant = variant
+      ? { ...variant, ...(activePatch && { patch: activePatch.originalPath, patchSha256: activePatch.sha256 }) }
+      : null
 
-  const forkConfig = {
-    action: 'run',
-    text: false,
-    id,
-    ...(at != null && { at }),
-    ...(turn != null && { turn }),
-    ...(store && { store }),
-    ...(explicitOut && { out: explicitOut }),
-    ...(resolvedVariant?.prompt && { prompt: resolvedVariant.prompt })
+    const forkConfig = {
+      action: 'run',
+      text: false,
+      id,
+      ...(at != null && { at }),
+      ...(turn != null && { turn }),
+      ...(store && { store }),
+      ...(explicitOut && { out: explicitOut }),
+      ...(resolvedVariant?.prompt && { prompt: resolvedVariant.prompt })
+    }
+    const forkPatch = buildPatch('run', forkConfig, Boolean(account))
+    const forkStart = Date.now()
+    const branch = runDshAction('run', forkPatch)
+    const forkMs = Date.now() - forkStart
+    if (branch.status !== 'forked' || (explicitOut && !samePath(branch.cwd, explicitOut)))
+      throw new Error('Unexpected fork result')
+
+    const drivePatch = buildPatch('drive', {
+      action: 'drive',
+      branch,
+      maxSteps: maxSteps ?? 1,
+      ...(resolvedVariant && { variant: resolvedVariant })
+    }, Boolean(account))
+    const runStart = Date.now()
+    const result = runDshAction('run', drivePatch, {
+      cwd: branch.cwd,
+      extraPatches: activePatch ? [activePatch.frozenPath] : []
+    })
+    const finished = Date.now()
+    const runMs = finished - runStart
+    return {
+      ...result,
+      engineVersion: pkg.version,
+      startedAt: new Date(started).toISOString(),
+      finishedAt: new Date(finished).toISOString(),
+      timing: { forkMs, runMs, totalMs: finished - started }
+    }
+  } finally {
+    ownFreeze?.cleanup()
   }
-  const forkPatch = buildPatch('run', forkConfig, Boolean(account))
-  const forkStart = Date.now()
-  const branch = runDshAction('run', forkPatch)
-  const forkMs = Date.now() - forkStart
-  if (branch.status !== 'forked' || (explicitOut && !samePath(branch.cwd, explicitOut)))
-    throw new Error('Unexpected fork result')
+}
 
-  const drivePatch = buildPatch('drive', {
-    action: 'drive',
-    branch,
-    maxSteps: maxSteps ?? 1,
-    ...(resolvedVariant && { variant: resolvedVariant })
-  }, Boolean(account))
-  const runStart = Date.now()
-  const result = runDshAction('run', drivePatch, {
-    cwd: branch.cwd,
-    extraPatches: extraPatch ? [extraPatch.path] : []
-  })
-  const finished = Date.now()
-  const runMs = finished - runStart
+function formatArmOutput(a) {
   return {
-    ...result,
-    engineVersion: pkg.version,
-    startedAt: new Date(started).toISOString(),
-    finishedAt: new Date(finished).toISOString(),
-    timing: { forkMs, runMs, totalMs: finished - started }
+    name: a.name,
+    ...(a.group && { group: a.group, repeat: a.repeat }),
+    variant: a.variant,
+    ...a.result,
+    ...(a.workspaceDiff !== undefined && { workspaceDiff: a.workspaceDiff })
   }
 }
 
 function runCompare(options, {
   executeBranch = executeBranchRun,
   attachDiffs = attachWorkspaceDiffs,
-  buildCmp = buildComparison
+  buildCmp = buildComparison,
+  validatePatch = executeBranch === executeBranchRun ? validateFrozenPatch : null
 } = {}) {
   const started = Date.now()
   const repeats = options.repeats ?? 1
@@ -531,69 +580,151 @@ function runCompare(options, {
     armsSpec = expandRepeatedArms(baseArms, repeats)
   }
 
-  // Validate all variant patch files up front before spending any model credits.
-  for (const arm of armsSpec) resolveVariantPatch(arm.variant)
-
-  const store = options.store ? resolve(options.store) : resolveEnvStore()
-  const at = options.at ?? options.event
-  const outRoot = options.out ? resolve(options.out) : null
-  if (outRoot) mkdirSync(outRoot)
-
-  const executed = new Array(armsSpec.length)
-  for (const idx of buildExecutionOrder(armsSpec)) {
-    const arm = armsSpec[idx]
-    const armOut = arm.out ? resolve(arm.out) : (outRoot ? join(outRoot, arm.name) : null)
-    const result = executeBranch({
-      id: options.id,
-      at,
-      turn: options.turn,
-      store,
-      explicitOut: armOut,
-      maxSteps: arm.maxSteps ?? options.maxSteps ?? 1,
-      account: arm.account ?? options.account ?? false,
-      variant: arm.variant
-    })
-    executed[idx] = {
-      name: arm.name,
-      ...(arm.group && { group: arm.group, repeat: arm.repeat }),
-      variant: arm.variant,
-      result
+  // Freeze and pre-validate all unique variant patch files once before spending any model credits.
+  const frozen = prepareFrozenPatches(armsSpec.map(a => a.variant))
+  try {
+    if (validatePatch) {
+      for (const entry of frozen.map.values()) validatePatch(entry)
     }
-  }
 
-  const diffStart = Date.now()
-  const arms = attachDiffs(executed)
-  const comparison = buildCmp(arms)
-  const finished = Date.now()
-  const diffMs = finished - diffStart
-  const forkMs = arms.reduce((sum, a) => sum + (a.result.timing?.forkMs ?? 0), 0)
-  const runMs = arms.reduce((sum, a) => sum + (a.result.timing?.runMs ?? 0), 0)
-  const first = arms[0].result
-  return {
-    schemaVersion: 1,
-    producer: 'dsh-agent-rsi/replay',
-    engineVersion: pkg.version,
-    action: 'compare',
-    parent: options.id,
-    at: first.at,
-    boundary: first.boundary,
-    turn: first.turn,
-    step: first.step,
-    store: first.store,
-    ...(outRoot && { out: outRoot }),
-    ...(repeats > 1 && { repeats }),
-    notRestored: NOT_RESTORED,
-    startedAt: new Date(started).toISOString(),
-    finishedAt: new Date(finished).toISOString(),
-    timing: { forkMs, runMs, diffMs, totalMs: finished - started },
-    arms: arms.map(a => ({
-      name: a.name,
-      ...(a.group && { group: a.group, repeat: a.repeat }),
-      variant: a.variant,
-      ...a.result,
-      workspaceDiff: a.workspaceDiff
-    })),
-    comparison
+    const store = options.store ? resolve(options.store) : resolveEnvStore()
+    const at = options.at ?? options.event
+    const outRoot = options.out ? resolve(options.out) : null
+    if (outRoot) mkdirSync(outRoot)
+    const progressFile = outRoot ? join(outRoot, '.replay-progress.json') : null
+
+    const order = buildExecutionOrder(armsSpec)
+    const executed = new Array(armsSpec.length)
+
+    for (let stepIdx = 0; stepIdx < order.length; stepIdx++) {
+      const idx = order[stepIdx]
+      const arm = armsSpec[idx]
+      const armOut = arm.out ? resolve(arm.out) : (outRoot ? join(outRoot, arm.name) : null)
+      const frozenPatch = arm.variant?.patch ? frozen.map.get(resolve(arm.variant.patch)) : null
+      const armVariant = arm.variant
+        ? { ...arm.variant, ...(frozenPatch && { patch: frozenPatch.originalPath, patchSha256: frozenPatch.sha256 }) }
+        : null
+      try {
+        const result = executeBranch({
+          id: options.id,
+          at,
+          turn: options.turn,
+          store,
+          explicitOut: armOut,
+          maxSteps: arm.maxSteps ?? options.maxSteps ?? 1,
+          account: arm.account ?? options.account ?? false,
+          variant: armVariant,
+          frozenPatch
+        })
+        executed[idx] = {
+          name: arm.name,
+          ...(arm.group && { group: arm.group, repeat: arm.repeat }),
+          variant: armVariant,
+          result
+        }
+        if (progressFile) {
+          const done = executed.filter(Boolean)
+          writeFileSync(progressFile, JSON.stringify({
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/replay',
+            engineVersion: pkg.version,
+            action: 'compare',
+            partial: true,
+            parent: options.id,
+            startedAt: new Date(started).toISOString(),
+            updatedAt: new Date().toISOString(),
+            completedCount: done.length,
+            totalArms: armsSpec.length,
+            completedArms: done.map(formatArmOutput),
+            pendingArms: order.slice(stepIdx + 1).map(i => armsSpec[i].name)
+          }, null, 2), 'utf8')
+        }
+      } catch (err) {
+        const completedRaw = executed.filter(Boolean)
+        const diffStart = Date.now()
+        let completedWithDiffs = completedRaw
+        let partialComparison = null
+        try {
+          if (completedRaw.length) completedWithDiffs = attachDiffs(completedRaw)
+          if (completedWithDiffs.length >= 2 && executed[0]) partialComparison = buildCmp(completedWithDiffs)
+        } catch {
+          // Preserve completed arm results even if diff calculation fails during error recovery.
+        }
+        const finished = Date.now()
+        const diffMs = finished - diffStart
+        const forkMs = completedRaw.reduce((sum, a) => sum + (a.result.timing?.forkMs ?? 0), 0)
+        const runMs = completedRaw.reduce((sum, a) => sum + (a.result.timing?.runMs ?? 0), 0)
+        const first = completedWithDiffs[0]?.result
+        const partialPayload = {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          engineVersion: pkg.version,
+          action: 'compare',
+          partial: true,
+          parent: options.id,
+          ...(first && {
+            at: first.at,
+            boundary: first.boundary,
+            turn: first.turn,
+            step: first.step,
+            store: first.store
+          }),
+          ...(outRoot && { out: outRoot }),
+          ...(repeats > 1 && { repeats }),
+          notRestored: NOT_RESTORED,
+          startedAt: new Date(started).toISOString(),
+          finishedAt: new Date(finished).toISOString(),
+          timing: { forkMs, runMs, diffMs, totalMs: finished - started },
+          completedArms: completedWithDiffs.map(formatArmOutput),
+          failedArm: {
+            name: arm.name,
+            ...(arm.group && { group: arm.group, repeat: arm.repeat }),
+            variant: armVariant,
+            error: err.message
+          },
+          pendingArms: order.slice(stepIdx + 1).map(i => armsSpec[i].name),
+          ...(partialComparison && { comparison: partialComparison })
+        }
+        if (progressFile) {
+          writeFileSync(progressFile, JSON.stringify({ ...partialPayload, error: { message: err.message } }, null, 2), 'utf8')
+        }
+        const failure = new Error(err.message)
+        failure.payload = partialPayload
+        throw failure
+      }
+    }
+
+    const diffStart = Date.now()
+    const arms = attachDiffs(executed)
+    const comparison = buildCmp(arms)
+    const finished = Date.now()
+    const diffMs = finished - diffStart
+    const forkMs = arms.reduce((sum, a) => sum + (a.result.timing?.forkMs ?? 0), 0)
+    const runMs = arms.reduce((sum, a) => sum + (a.result.timing?.runMs ?? 0), 0)
+    if (progressFile) rmSync(progressFile, { force: true })
+    const first = arms[0].result
+    return {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/replay',
+      engineVersion: pkg.version,
+      action: 'compare',
+      parent: options.id,
+      at: first.at,
+      boundary: first.boundary,
+      turn: first.turn,
+      step: first.step,
+      store: first.store,
+      ...(outRoot && { out: outRoot }),
+      ...(repeats > 1 && { repeats }),
+      notRestored: NOT_RESTORED,
+      startedAt: new Date(started).toISOString(),
+      finishedAt: new Date(finished).toISOString(),
+      timing: { forkMs, runMs, diffMs, totalMs: finished - started },
+      arms: arms.map(formatArmOutput),
+      comparison
+    }
+  } finally {
+    frozen.cleanup()
   }
 }
 
@@ -656,7 +787,10 @@ if (isMain) {
       console.log(JSON.stringify(result))
     }
   } catch (error) {
-    console.log(JSON.stringify({ schemaVersion: 1, producer: 'dsh-agent-rsi/replay', error: { message: error.message } }))
+    const out = error?.payload
+      ? { ...error.payload, error: { message: error.message } }
+      : { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', error: { message: error.message } }
+    console.log(JSON.stringify(out))
     process.exitCode = 1
   }
 }

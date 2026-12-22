@@ -235,8 +235,37 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
       { group: 'baseline', runs: 2, allSameStatus: true, allSameFinalText: true, allSameWorkspace: true }
     ])
 
-    const extraPatchFile = join(sb.root, 'noop-variant.yml')
-    writeFileSync(extraPatchFile, '[]\n')
+    // Verify relative ./ plugin path inside --patch works through frozen snapshot copy
+    const patchDir = join(sb.root, 'variant-patches')
+    mkdirSync(patchDir)
+    writeFileSync(join(patchDir, 'marker-plugin.mjs'), [
+      "export const name = 'replay-patch-marker'",
+      'export function apply() { process.env.DSH_REPLAY_PATCH_MARKER = "v1" }'
+    ].join('\n') + '\n')
+    const extraPatchFile = join(patchDir, 'relative-variant.yml')
+    writeFileSync(extraPatchFile, '- insert:\n    - id: replay-patch-marker\n      name: ./marker-plugin.mjs\n')
+
+    // Invalid YAML patch must fail in preflight BEFORE executing baseline or creating arm dirs
+    const badPatchFile = join(patchDir, 'broken.yml')
+    writeFileSync(badPatchFile, 'bad: [unterminated\n')
+    const badCmpOut = join(sb.root, 'compare-bad-patch')
+    const badCmp = runCli(['--json'], {
+      cwd: sb.root, env,
+      input: JSON.stringify({
+        action: 'compare',
+        id: recorded.id,
+        event: step1End.seq,
+        out: badCmpOut,
+        variants: [
+          { name: 'baseline' },
+          { name: 'broken', patch: badPatchFile }
+        ]
+      })
+    })
+    assert.equal(badCmp.status, 1)
+    assert.match(JSON.parse(badCmp.stdout).error.message, /Invalid variant patch/)
+    assert.equal(existsSync(badCmpOut), false)
+
     const cmpMultiOut = join(sb.root, 'compare-multi')
     const cmpMulti = runCliJson(['--json'], {
       cwd: sb.root, env,
@@ -256,7 +285,7 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     assert.equal(cmpMulti.arms.length, 3)
     assert.equal(cmpMulti.arms[1].finalText, 'wrote variant note')
     assert.deepEqual(cmpMulti.arms[1].workspaceDiff.addedFiles, ['variant-note.txt'])
-    assert.equal(cmpMulti.arms[2].finalText, '[TAG] observed first')
+    assert.equal(cmpMulti.arms[2].finalText, '[TAG] observed first (patch:v1)')
     assert.match(cmpMulti.arms[2].variant.patchSha256, /^[a-f0-9]{64}$/)
     assert.equal(cmpMulti.comparison.deltas[0].name, 'writer')
     assert.equal(cmpMulti.comparison.deltas[0].sameWorkspace, false)

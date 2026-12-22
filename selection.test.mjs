@@ -459,7 +459,7 @@ test('parseWin32Shim and buildWin32CmdInvocation handle npm shims and spaced Des
 
 test('compare --repeats interleaves execution by repeat while preserving grouped output order', async () => {
   const { basename, join } = await import('node:path')
-  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { existsSync, mkdtempSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { invoke } = await import('./cli.mjs')
 
@@ -495,6 +495,228 @@ test('compare --repeats interleaves execution by repeat while preserving grouped
       ['concise-3', 'concise', 3]
     ])
     assert.equal(res.repeats, 3)
+    assert.equal(existsSync(join(outRoot, '.replay-progress.json')), false)
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('prepareFrozenPatches freezes bytes against TOCTOU and preserves relative plugin path anchoring', async () => {
+  const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { dirname, join, resolve } = await import('node:path')
+  const { prepareFrozenPatches, invoke } = await import('./cli.mjs')
+
+  const base = mkdtempSync(join(tmpdir(), 'dsh-replay-freeze-'))
+  try {
+    const absPatch = join(base, 'abs.yml')
+    const relPatch = join(base, 'rel.yml')
+    writeFileSync(absPatch, '- id: demo\n  config:\n    v: 1\n')
+    writeFileSync(relPatch, '- insert:\n    - id: local-p\n      name: ./local-plugin.mjs\n')
+
+    const frozen = prepareFrozenPatches([{ patch: absPatch }, { patch: absPatch }, { patch: relPatch }])
+    try {
+      assert.equal(frozen.map.size, 2)
+      const absEntry = frozen.map.get(resolve(absPatch))
+      const relEntry = frozen.map.get(resolve(relPatch))
+      // Patch without relative plugin path lives in tmpdir(); relative plugin patch stays beside original
+      assert.notEqual(dirname(absEntry.frozenPath), base)
+      assert.equal(dirname(relEntry.frozenPath), base)
+
+      // Mutating original file after freeze does not alter frozen bytes
+      writeFileSync(absPatch, '- id: demo\n  config:\n    v: 2\n')
+      assert.match(readFileSync(absEntry.frozenPath, 'utf8'), /v: 1/)
+    } finally {
+      frozen.cleanup()
+    }
+    for (const entry of frozen.map.values()) assert.equal(existsSync(entry.frozenPath), false)
+
+    // End-to-end compare repeats share one frozen snapshot even if original patch changes mid-run
+    writeFileSync(absPatch, 'v1-content\n')
+    const seen = []
+    invoke({
+      action: 'compare', id: 's-1', turn: 1, repeats: 2,
+      variants: [{ name: 'p', patch: absPatch }]
+    }, {
+      executeBranch({ variant, frozenPatch }) {
+        seen.push({ sha: variant.patchSha256, content: readFileSync(frozenPatch.frozenPath, 'utf8') })
+        // Mutate original patch during arm 1
+        writeFileSync(absPatch, 'v2-mutated\n')
+        return {
+          schemaVersion: 1, action: 'run', id: `c-${seen.length}`, parent: 's-1',
+          cwd: base, store: '/tmp/s', at: 1, boundary: 'step/start', turn: 1, step: 1,
+          status: 'completed', finalText: 'ok', steps: 1, modelCalls: 1, toolCalls: 0, toolErrors: 0, durationMs: 5, usage: {},
+          timing: { forkMs: 1, runMs: 2, totalMs: 3 }
+        }
+      },
+      attachDiffs: arms => arms.map(a => ({ ...a, workspaceDiff: { tree: 't1', hasChanges: false, changedFiles: [], addedFiles: [], deletedFiles: [], stat: '', patch: '', patchTruncated: false } })),
+      buildCmp: arms => ({ baseline: arms[0].name, deltas: [] })
+    })
+    assert.equal(seen.length, 2)
+    assert.equal(seen[0].sha, seen[1].sha)
+    assert.equal(seen[0].content, 'v1-content\n')
+    assert.equal(seen[1].content, 'v1-content\n')
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('compare preserves completedArms, failedArm, pendingArms and progress file on mid-batch failure', async () => {
+  const { existsSync, mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { basename, join } = await import('node:path')
+  const { invoke } = await import('./cli.mjs')
+
+  const base = mkdtempSync(join(tmpdir(), 'dsh-replay-partial-'))
+  try {
+    const outRoot = join(base, 'cmp-fail')
+    let calls = 0
+    let caught = null
+    try {
+      invoke({
+        action: 'compare', id: 's-1', turn: 1, name: 'v', inject: 'try', repeats: 2, out: outRoot
+      }, {
+        executeBranch(args) {
+          calls++
+          const label = basename(args.explicitOut)
+          if (label === 'baseline-2') throw new Error('Simulated API failure on arm 3')
+          return {
+            schemaVersion: 1, action: 'run', id: `child-${calls}`, parent: args.id,
+            cwd: args.explicitOut, store: '/tmp/store', at: 1, boundary: 'step/start', turn: 1, step: 1,
+            status: 'completed', finalText: label,
+            steps: 1, modelCalls: 1, toolCalls: 0, toolErrors: 0, durationMs: 10, usage: { inputTokens: 10 },
+            timing: { forkMs: 1, runMs: 2, totalMs: 3 }
+          }
+        },
+        attachDiffs: arms => arms.map(a => ({ ...a, workspaceDiff: { tree: 't1', hasChanges: false, changedFiles: [], addedFiles: [], deletedFiles: [], stat: '', patch: '', patchTruncated: false } })),
+        buildCmp: arms => ({ baseline: arms[0].name, deltas: [{ name: arms[1].name, sameWorkspace: true }] })
+      })
+    } catch (err) {
+      caught = err
+    }
+
+    assert.ok(caught?.payload, 'Expected structured partial payload on mid-batch error')
+    assert.equal(caught.payload.partial, true)
+    assert.deepEqual(caught.payload.completedArms.map(a => a.name), ['baseline-1', 'v-1'])
+    assert.equal(caught.payload.failedArm.name, 'baseline-2')
+    assert.match(caught.payload.failedArm.error, /Simulated API failure/)
+    assert.deepEqual(caught.payload.pendingArms, ['v-2'])
+    assert.equal(caught.payload.comparison.deltas.length, 1)
+
+    const progressPath = join(outRoot, '.replay-progress.json')
+    assert.equal(existsSync(progressPath), true)
+    const saved = JSON.parse(readFileSync(progressPath, 'utf8'))
+    assert.equal(saved.partial, true)
+    assert.deepEqual(saved.completedArms.map(a => a.name), ['baseline-1', 'v-1'])
+    assert.equal(saved.failedArm.name, 'baseline-2')
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('snapshot.ignored stays invariant on nested ignored directories and buildComparison reuses cached worktree trees', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { capture, workspaceDiff, compareWorkspaces } = await import('./snapshots.mjs')
+  const { buildComparison } = await import('./compare.mjs')
+
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
+  const runGit = (cwd, args) => execFileSync('git', [
+    '-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', '-c', 'commit.gpgSign=false',
+    '-c', 'user.name=T', '-c', 'user.email=t@t', ...args
+  ], { cwd, encoding: 'utf8', env: cleanEnv })
+
+  const base = mkdtempSync(join(tmpdir(), 'dsh-replay-ign-tree-'))
+  try {
+    const src = join(base, 'src')
+    const store = join(base, 'store')
+    mkdirSync(src)
+    runGit(src, ['init', '--quiet'])
+    writeFileSync(join(src, '.gitignore'), '*.log\nbuild/\n')
+    writeFileSync(join(src, 'a.txt'), 'ok\n')
+    runGit(src, ['add', '.'])
+    runGit(src, ['commit', '-qm', 'init'])
+
+    mkdirSync(join(src, 'logs', 'sub'), { recursive: true })
+    writeFileSync(join(src, 'logs', 'sub', 'one.log'), 'x\n')
+    const header = { id: 'sess-ign', createdAt: 1, cwd: src }
+    assert.equal(capture(store, header, { seq: 1, type: 'step/end', data: { turn: 1, step: 1 } }).ignored, 1)
+
+    // Adding a non-ignored file inside logs/ must NOT change the ignored count
+    writeFileSync(join(src, 'logs', 'keep.txt'), 'keep\n')
+    assert.equal(capture(store, header, { seq: 2, type: 'step/end', data: { turn: 1, step: 2 } }).ignored, 1)
+
+    mkdirSync(join(src, 'build', 'deep'), { recursive: true })
+    writeFileSync(join(src, 'build', 'deep', 'out.bin'), 'bin\n')
+    assert.equal(capture(store, header, { seq: 3, type: 'step/end', data: { turn: 1, step: 3 } }).ignored, 2)
+
+    // 10-arm A/A: stability uses cached workspaceDiff.tree so compareFs is only called 9 times (deltas only), not 18
+    const diff = workspaceDiff(src)
+    assert.match(diff.tree, /^[a-f0-9]{40}$/)
+    let compareCalls = 0
+    const spyCompare = (a, b, opts) => {
+      compareCalls++
+      return compareWorkspaces(a, b, opts)
+    }
+    const arms = Array.from({ length: 10 }, (_, i) => ({
+      name: `baseline-${i + 1}`,
+      group: 'baseline',
+      repeat: i + 1,
+      result: { cwd: src, status: 'completed', finalText: 'ok', steps: 1, modelCalls: 1, toolCalls: 0, toolErrors: 0, durationMs: 10, usage: {} },
+      workspaceDiff: diff
+    }))
+    const cmp = buildComparison(arms, { compareFs: spyCompare })
+    assert.equal(compareCalls, 9)
+    assert.deepEqual(cmp.stability, [
+      { group: 'baseline', runs: 10, allSameStatus: true, allSameFinalText: true, allSameWorkspace: true }
+    ])
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('compareWorkspaces handles >64 MiB diffs without ENOBUFS and truncates patch cleanly', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { workspaceDiff, compareWorkspaces } = await import('./snapshots.mjs')
+
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)))
+  const runGit = (cwd, args) => execFileSync('git', [
+    '-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', '-c', 'commit.gpgSign=false',
+    '-c', 'user.name=T', '-c', 'user.email=t@t', ...args
+  ], { cwd, encoding: 'utf8', env: cleanEnv })
+
+  const base = mkdtempSync(join(tmpdir(), 'dsh-replay-bigdiff-'))
+  try {
+    const dirA = join(base, 'a')
+    const dirB = join(base, 'b')
+    for (const dir of [dirA, dirB]) {
+      mkdirSync(dir)
+      runGit(dir, ['init', '--quiet'])
+      writeFileSync(join(dir, 'big.txt'), 'seed\n')
+      runGit(dir, ['add', '.'])
+      runGit(dir, ['commit', '-qm', 'init'])
+    }
+    // 35 MiB each of completely different lines => ~70 MiB unified cross-diff (> 64 MiB maxBuffer)
+    const lineA = 'a'.repeat(99) + '\n'
+    const lineB = 'b'.repeat(99) + '\n'
+    writeFileSync(join(dirA, 'big.txt'), lineA.repeat(360000))
+    writeFileSync(join(dirB, 'big.txt'), lineB.repeat(360000))
+
+    const diffA = workspaceDiff(dirA, { maxPatchBytes: 4096 })
+    const diffB = workspaceDiff(dirB, { maxPatchBytes: 4096 })
+    assert.equal(diffA.patchTruncated, true)
+    assert.ok(Buffer.byteLength(diffA.patch, 'utf8') <= 4096)
+
+    const cross = compareWorkspaces(dirA, dirB, { maxPatchBytes: 4096, treeA: diffA.tree, treeB: diffB.tree })
+    assert.equal(cross.sameWorkspace, false)
+    assert.deepEqual(cross.filesDifferent, ['big.txt'])
+    assert.equal(cross.patchTruncated, true)
+    assert.ok(Buffer.byteLength(cross.patch, 'utf8') <= 4096)
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
