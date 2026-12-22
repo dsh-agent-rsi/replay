@@ -722,6 +722,245 @@ test('compareWorkspaces handles >64 MiB diffs without ENOBUFS and truncates patc
   }
 })
 
+test('tree helpers enforce null propagation, skip inherited fork prefixes, detect concurrency, and build DAG edges', async () => {
+  const {
+    buildRunTreeArtifacts,
+    collectCatalogChildren,
+    collectOfflineTree,
+    summarizeEvents,
+    sumUsage
+  } = await import('./tree.mjs')
+  const { parseArgs, validateInput } = await import('./cli.mjs')
+  const { buildComparison } = await import('./compare.mjs')
+
+  // summarizeEvents: root vs child empty handling, retries -> null, reasoningTokens separate
+  const emptyRoot = summarizeEvents([], { zeroIfEmpty: false })
+  assert.equal(emptyRoot.usage.outputTokens, null)
+  const emptyChild = summarizeEvents([], { zeroIfEmpty: true })
+  assert.equal(emptyChild.usage.outputTokens, 0)
+
+  const retried = summarizeEvents([
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'assistant/attempt', data: {} },
+    { type: 'assistant/message', data: { usage: { inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, reasoningTokens: 5 } } }
+  ])
+  assert.equal(retried.modelCalls, 2)
+  assert.equal(retried.attemptsWithoutMessage, 1)
+  assert.equal(retried.usage.outputTokens, null)
+  assert.equal(retried.usage.reasoningTokens, null)
+
+  const completeEvents = [
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'tool/call', data: { name: 'read' } },
+    { type: 'tool/result', data: { message: { isError: true } } },
+    { type: 'assistant/message', data: { usage: { inputTokens: 10, cacheReadTokens: 2, cacheWriteTokens: 0, outputTokens: 4, reasoningTokens: 3 } } },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } }
+  ]
+  const complete = summarizeEvents(completeEvents)
+  assert.equal(complete.usage.outputTokens, 4)
+  assert.equal(complete.usage.reasoningTokens, 3)
+  assert.equal(complete.toolCalls, 1)
+  assert.equal(complete.toolErrors, 1)
+
+  // sumUsage propagates null strictly
+  assert.deepEqual(sumUsage([]), {
+    inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0
+  })
+  const merged = sumUsage([
+    { inputTokens: 10, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 2 },
+    { inputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: null, reasoningTokens: 1 }
+  ])
+  assert.equal(merged.inputTokens, 30)
+  assert.equal(merged.outputTokens, null)
+  assert.equal(merged.reasoningTokens, 3)
+
+  // collectCatalogChildren dedupes and respects fromSeq
+  const rootEvents = [
+    { seq: 0, type: 'step/start', data: { turn: 1, step: 1 } },
+    { seq: 1, type: 'subagent/catalog', data: { childId: 'old-child', mode: 'continuable', name: 'old' } },
+    { seq: 2, type: 'subagent/catalog', data: { childId: 'child-1', mode: 'continuable', name: 'worker', label: 'Worker' } },
+    { seq: 3, type: 'subagent/catalog', data: { childId: 'child-1', mode: 'continuable', name: 'worker' } },
+    { seq: 4, type: 'subagent/catalog', data: { childId: 'ext-1', mode: 'external', name: 'ext' } },
+    { seq: 5, type: 'assistant/message', data: { usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 1 } } },
+    { seq: 6, type: 'turn/end', data: { reason: { kind: 'completed' } } }
+  ]
+  assert.deepEqual(collectCatalogChildren(rootEvents, 2).map(c => c.id), ['child-1', 'ext-1'])
+
+  // collectOfflineTree skips inheritedEventCount (subagent_fork), walks depth 2, guards cycles, handles external child
+  const fakeSessions = {
+    'child-1': {
+      inheritedEventCount: 2,
+      persistedEventCount: 6,
+      events: [
+        // Inherited parent prefix (must NOT be counted!)
+        { seq: 0, type: 'step/start', data: { turn: 1, step: 1 } },
+        { seq: 1, type: 'assistant/message', data: { usage: { inputTokens: 999, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 999, reasoningTokens: 0 } } },
+        // Child's own events
+        { seq: 2, type: 'step/start', data: { turn: 2, step: 1 } },
+        { seq: 3, type: 'subagent/catalog', data: { childId: 'grandchild-1', mode: 'continuable', name: 'leaf' } },
+        { seq: 4, type: 'assistant/message', data: { usage: { inputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 8, reasoningTokens: 2 } } },
+        { seq: 5, type: 'turn/end', data: { reason: { kind: 'completed' } } }
+      ]
+    },
+    'grandchild-1': {
+      inheritedEventCount: 0,
+      persistedEventCount: 4,
+      events: [
+        { seq: 0, type: 'step/start', data: { turn: 1, step: 1 } },
+        // Cycle back to root must be ignored
+        { seq: 1, type: 'subagent/catalog', data: { childId: 'root-1', mode: 'continuable', name: 'cycle' } },
+        { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, reasoningTokens: 0 } } },
+        { seq: 3, type: 'turn/end', data: { reason: { kind: 'error' } } }
+      ]
+    }
+  }
+  const fakeSessionData = {
+    async open(id) {
+      const entry = fakeSessions[id]
+      if (!entry) throw new Error('missing session')
+      return {
+        inheritedEventCount: entry.inheritedEventCount,
+        persistedEventCount: entry.persistedEventCount,
+        async readEvents(from, to) { return entry.events.slice(from, to) }
+      }
+    }
+  }
+  const offline = await collectOfflineTree(fakeSessionData, 'root-1', rootEvents.slice(2))
+  assert.equal(offline.subagents.count, 3)
+  assert.equal(offline.subagents.maxDepth, 2)
+  assert.equal(offline.subagents.failed, 1) // grandchild-1 ended in error
+  assert.equal(offline.subagents.accountingComplete, false) // ext-1 has no local log
+  assert.equal(offline.subagents.items[0].steps, 1) // inherited prefix skipped!
+  assert.equal(offline.subagents.items[0].usage.inputTokens, 20)
+  assert.equal(offline.subagents.items[2].hasLog, false)
+  assert.equal(offline.subagents.usage.outputTokens, null)
+  assert.equal(offline.graph.nodes.length, 4)
+  assert.deepEqual(offline.graph.edges.map(e => [e.from, e.to]), [
+    ['root-1', 'child-1'],
+    ['child-1', 'grandchild-1'],
+    ['root-1', 'ext-1']
+  ])
+
+  // Single-agent buildRunTreeArtifacts keeps tree === root
+  const single = buildRunTreeArtifacts({
+    rootId: 'root-1',
+    rootSummary: complete,
+    rootStatus: 'completed',
+    rootReason: 'completed',
+    rootStartTree: 'a'.repeat(40),
+    rootEndTree: 'b'.repeat(40)
+  })
+  assert.equal(single.subagents.count, 0)
+  assert.equal(single.subagents.accountingComplete, true)
+  assert.deepEqual(single.tree.usage, complete.usage)
+  assert.equal(single.tree.steps, 1)
+  assert.equal(single.graph.nodes.length, 1)
+  assert.equal(single.graph.edges.length, 0)
+
+  // Mixed live activation + catalog-only nested child preserves edges for all children
+  const mixed = buildRunTreeArtifacts({
+    rootId: 'root-1',
+    rootSummary: complete,
+    rootStatus: 'completed',
+    rootReason: 'completed',
+    activations: [{ runId: 'r1', parentId: 'root-1', childId: 'c1', provider: 'spawn', local: true }],
+    childRecords: [
+      { id: 'c1', parentId: 'root-1', depth: 1, provider: 'spawn', mode: null, local: true, hasLog: true, status: 'completed', stopReason: 'completed', startTree: '1'.repeat(40), endTree: '2'.repeat(40), concurrentWriters: true, summary: complete },
+      { id: 'c2', parentId: 'c1', depth: 2, provider: null, mode: 'continuable', local: true, hasLog: true, status: 'completed', stopReason: 'completed', startTree: null, endTree: null, concurrentWriters: false, summary: complete, parentSeq: 4 }
+    ]
+  })
+  assert.equal(mixed.subagents.concurrentWriters, true)
+  assert.equal(mixed.tree.steps, 3)
+  assert.equal(mixed.tree.usage.outputTokens, 12)
+  assert.equal(mixed.subagents.items[0].provider, 'spawn')
+  assert.equal(mixed.subagents.items[0].mode, undefined)
+  assert.equal(mixed.subagents.items[1].provider, undefined)
+  assert.equal(mixed.subagents.items[1].mode, 'continuable')
+  assert.deepEqual(mixed.graph.edges.map(e => [e.from, e.to]), [['root-1', 'c1'], ['c1', 'c2']])
+
+  // Regression [P1]: collectOfflineTree with fromSeq excludes inherited root catalog events and prefix steps/usage
+  const inheritedRootEvents = [
+    { seq: 0, type: 'step/start', data: { turn: 1, step: 1 } },
+    { seq: 1, type: 'subagent/catalog', data: { childId: 'src-child', mode: 'continuable', name: 'old' } },
+    { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, reasoningTokens: 0 } } },
+    { seq: 3, type: 'step/start', data: { turn: 2, step: 1 } },
+    { seq: 4, type: 'assistant/message', data: { usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 } } },
+    { seq: 5, type: 'turn/end', data: { reason: { kind: 'completed' } } }
+  ]
+  const fromSeqTree = await collectOfflineTree(fakeSessionData, 'branch-1', inheritedRootEvents, { fromSeq: 3 })
+  assert.equal(fromSeqTree.subagents.count, 0)
+  assert.equal(fromSeqTree.graph.nodes[0].steps, 1)
+  assert.equal(fromSeqTree.graph.nodes[0].usage.inputTokens, 10)
+  assert.equal(fromSeqTree.graph.edges.length, 0)
+  assert.equal(offline.subagents.items[0].provider, undefined)
+  assert.equal(offline.subagents.items[0].mode, 'continuable')
+
+  // Regression [P2]: DSH stopReason (aborted/max-tokens/refusal) overrides an earlier completed turn/end
+  const { deriveChildStatus } = await import('./tree.mjs')
+  for (const reason of ['aborted', 'max-tokens', 'refusal']) {
+    const derived = deriveChildStatus(complete, reason)
+    assert.deepEqual(derived, { status: 'incomplete', stopReason: reason })
+    const failedTree = buildRunTreeArtifacts({
+      rootId: 'root-1',
+      rootSummary: complete,
+      rootStatus: 'completed',
+      rootReason: 'completed',
+      childRecords: [
+        { id: 'c-fail', parentId: 'root-1', depth: 1, provider: 'spawn', mode: null, local: true, hasLog: true, ...derived, startTree: null, endTree: null, concurrentWriters: false, summary: complete }
+      ]
+    })
+    assert.equal(failedTree.subagents.failed, 1)
+  }
+
+  // CLI flag validation for --max-tree-steps and inspect --tree
+  const inspectParsed = validateInput(parseArgs(['inspect', '--id', 's1', '--tree']))
+  assert.equal(inspectParsed.options.tree, true)
+  const runParsed = validateInput(parseArgs(['run', '--id', 's1', '--turn', '1', '--max-tree-steps', '6']))
+  assert.equal(runParsed.options.maxTreeSteps, 6)
+  const cmpParsed = validateInput(parseArgs(['compare', '--id', 's1', '--turn', '1', '--max-tree-steps', '8', '--repeats', '2']))
+  assert.equal(cmpParsed.options.maxTreeSteps, 8)
+  const varParsed = validateInput({
+    action: 'compare',
+    id: 's1',
+    turn: 1,
+    variants: [{ name: 'a', maxTreeSteps: 4 }, { name: 'b', maxTreeSteps: 10 }]
+  })
+  assert.equal(varParsed.options.variants[1].maxTreeSteps, 10)
+  assert.throws(() => validateInput(parseArgs(['run', '--id', 's1', '--turn', '1', '--max-tree-steps', '0'])))
+  assert.throws(() => validateInput(parseArgs(['run', '--id', 's1', '--turn', '1', '--max-tree-steps', '-1'])))
+
+  // buildComparison emits treeDelta when arms carry tree metrics
+  const baseArm = {
+    name: 'baseline',
+    workspaceDiff: { changedFiles: [], addedFiles: [], deletedFiles: [], tree: 'a'.repeat(40) },
+    result: {
+      cwd: '/tmp/a', status: 'completed', finalText: 'ok', steps: 1, modelCalls: 1, toolCalls: 0, toolErrors: 0, durationMs: 10,
+      usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 4, reasoningTokens: 0 },
+      subagents: { count: 0 },
+      tree: { steps: 1, modelCalls: 1, toolCalls: 0, toolErrors: 0, usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 4, reasoningTokens: 0 } }
+    }
+  }
+  const treatArm = {
+    name: 'multi',
+    workspaceDiff: { changedFiles: [], addedFiles: [], deletedFiles: [], tree: 'a'.repeat(40) },
+    result: {
+      cwd: '/tmp/b', status: 'completed', finalText: 'ok', steps: 1, modelCalls: 1, toolCalls: 1, toolErrors: 0, durationMs: 20,
+      usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 4, reasoningTokens: 0 },
+      subagents: { count: 1 },
+      tree: { steps: 3, modelCalls: 3, toolCalls: 2, toolErrors: 1, usage: { inputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 14, reasoningTokens: 2 } }
+    }
+  }
+  const cmp = buildComparison([baseArm, treatArm], { compareFs: () => ({ sameWorkspace: true, filesDifferent: [], patch: '', patchTruncated: false }) })
+  assert.deepEqual(cmp.deltas[0].treeDelta, {
+    stepsDelta: 2,
+    modelCallsDelta: 2,
+    toolCallsDelta: 2,
+    toolErrorsDelta: 1,
+    subagentCountDelta: 1,
+    usageDelta: { inputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, reasoningTokens: 2 }
+  })
+})
+
 
 
 

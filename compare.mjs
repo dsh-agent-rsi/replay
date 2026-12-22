@@ -41,6 +41,19 @@ export function buildComparison(arms, { compareFs = compareWorkspaces, maxPatchB
       ...(baseline.workspaceDiff?.tree && { treeA: baseline.workspaceDiff.tree }),
       ...(arm.workspaceDiff?.tree && { treeB: arm.workspaceDiff.tree })
     })
+    const treeDelta = (baseline.result.tree || arm.result.tree)
+      ? {
+          stepsDelta: numericDelta(baseline.result.tree?.steps, arm.result.tree?.steps),
+          modelCallsDelta: numericDelta(baseline.result.tree?.modelCalls, arm.result.tree?.modelCalls),
+          toolCallsDelta: numericDelta(baseline.result.tree?.toolCalls, arm.result.tree?.toolCalls),
+          toolErrorsDelta: numericDelta(baseline.result.tree?.toolErrors, arm.result.tree?.toolErrors),
+          subagentCountDelta: numericDelta(baseline.result.subagents?.count, arm.result.subagents?.count),
+          usageDelta: Object.fromEntries(USAGE_FIELDS.map(field => [
+            field,
+            numericDelta(baseline.result.tree?.usage?.[field], arm.result.tree?.usage?.[field])
+          ]))
+        }
+      : null
     return {
       name: arm.name,
       sameStatus: baseline.result.status === arm.result.status,
@@ -52,6 +65,7 @@ export function buildComparison(arms, { compareFs = compareWorkspaces, maxPatchB
       toolErrorsDelta: numericDelta(baseline.result.toolErrors, arm.result.toolErrors),
       durationMsDelta: numericDelta(baseline.result.durationMs, arm.result.durationMs),
       usageDelta,
+      ...(treeDelta && { treeDelta }),
       changedFilesOnlyInBaseline,
       changedFilesOnlyInVariant,
       changedFilesInBoth,

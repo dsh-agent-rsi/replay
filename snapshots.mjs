@@ -159,6 +159,14 @@ function writeWorktreeTree(root) {
   } finally { rmSync(index, { force: true }) }
 }
 
+export function captureWorktreeTree(dir) {
+  try {
+    return writeWorktreeTree(realpath(dir))
+  } catch {
+    return null
+  }
+}
+
 export const NOT_RESTORED = Object.freeze(['gitignored_files', 'env_vars', 'external_side_effects'])
 
 export function capture(store, header, event) {

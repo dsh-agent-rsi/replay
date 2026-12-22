@@ -4,6 +4,7 @@ import { isAbsolute } from 'node:path'
 import { capture, defaultOut, defaultStore, hasSnapshot, NOT_RESTORED, restore, samePath } from './snapshots.mjs'
 import { select, plan } from './selection.mjs'
 import { drive } from './runner.mjs'
+import { collectOfflineTree } from './tree.mjs'
 
 export const name = 'dsh-rsi-replay'
 export const inject = ['sessions', 'sessionData', 'sessionPersistence']
@@ -44,6 +45,11 @@ async function query(ctx, cfg) {
     const unit = cfg.turn == null ? 'event' : 'turn'
     const returned = unit === 'event' ? range.length : range.filter(e => e.type === 'turn/end').length
     const store = resolveSessionStore(cfg, data.header, true)
+    const inherited = Number.isSafeInteger(data.inheritedEventCount) && data.inheritedEventCount > 0
+      ? data.inheritedEventCount : 0
+    const own = range.slice(inherited)
+    const includeTree = !replay && (Boolean(cfg.tree) || own.some(e => e.type === 'subagent/catalog'))
+    const treeData = includeTree ? await collectOfflineTree(ctx.sessionData, cfg.id, own) : null
     return {
       id: cfg.id, count, at: range.at(-1)?.seq ?? null,
       ...(store && { store }),
@@ -54,7 +60,8 @@ async function query(ctx, cfg) {
         if (store && ['step/start', 'step/end'].includes(e.type))
           row.hasSnapshot = hasSnapshot(store, data.header, e.seq)
         return row
-      })
+      }),
+      ...(treeData && { subagents: treeData.subagents, graph: treeData.graph })
     }
   }
   const store = resolveSessionStore(cfg, data.header, false)

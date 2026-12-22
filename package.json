@@ -10,7 +10,7 @@
   },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "files": [
-    "plugin.mjs", "runner.mjs", "snapshots.mjs", "selection.mjs", "compare.mjs",
+    "plugin.mjs", "runner.mjs", "snapshots.mjs", "selection.mjs", "compare.mjs", "tree.mjs",
     "cordis.patch.yml", "cli.mjs", "assets/", "CHANGELOG.md", "README.zh-CN.md", "PROTOCOL.md", "PROTOCOL.zh-CN.md"
   ],
   "scripts": {

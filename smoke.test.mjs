@@ -467,3 +467,132 @@ test('packed tarball works both via standalone npm install (dsh-replay) and via 
     sb.cleanup()
   }
 })
+
+test('multi-agent subagent run tracks full tree accounting, DAG graph, maxTreeSteps, offline inspect, and eval compare/aggregate', () => {
+  const sb = makeSandbox()
+  try {
+    const env = { DSH_HOME: sb.home }
+    sb.installOfflineStream()
+    writeFileSync(join(sb.source, 'example.txt'), 'first\n')
+
+    const recorded = runCliJson(['record', 'Check the first version'], { cwd: sb.source, env })
+    const step1End = recorded.checkpoints.find(c => c.type === 'step/end' && c.step === 1)
+    assert.ok(step1End)
+
+    // 1. Run a branch that delegates to a real in-process subagent and waits for settlement via waitForTreeWork
+    const multiRun = runCliJson([
+      'run', '--id', recorded.id, '--event', String(step1End.seq),
+      '--inject', 'DELEGATE_SUBAGENT',
+      '--max-steps', '5',
+      '--max-tree-steps', '10'
+    ], { cwd: sb.root, env })
+    assert.equal(multiRun.status, 'completed')
+    assert.equal(multiRun.finalText, 'synthesized: worker-verified-result')
+    assert.equal(multiRun.scope, 'root_agent')
+    assert.equal(multiRun.maxTreeSteps, 10)
+    assert.equal(multiRun.subagents.count, 1)
+    assert.equal(multiRun.subagents.activations, 1)
+    assert.equal(multiRun.subagents.maxDepth, 1)
+    assert.equal(multiRun.subagents.failed, 0)
+    assert.equal(multiRun.subagents.accountingComplete, true)
+    assert.equal(multiRun.subagents.items[0].name, 'worker')
+    assert.equal(multiRun.subagents.items[0].steps, 2)
+    assert.equal(multiRun.subagents.items[0].toolCalls, 1)
+    assert.equal(multiRun.subagents.items[0].usage.inputTokens, 16)
+    assert.equal(multiRun.subagents.items[0].usage.outputTokens, 7)
+    assert.equal(multiRun.subagents.items[0].usage.reasoningTokens, 5)
+    assert.match(multiRun.subagents.items[0].startTree, /^[a-f0-9]{40}$/)
+    assert.match(multiRun.subagents.items[0].endTree, /^[a-f0-9]{40}$/)
+    assert.equal(multiRun.tree.steps, multiRun.steps + multiRun.subagents.steps)
+    assert.equal(multiRun.tree.toolCalls, multiRun.toolCalls + multiRun.subagents.toolCalls)
+    assert.equal(multiRun.tree.usage.inputTokens, multiRun.usage.inputTokens + 16)
+    assert.equal(multiRun.tree.usage.outputTokens, multiRun.usage.outputTokens + 7)
+    assert.equal(multiRun.tree.usage.reasoningTokens, multiRun.usage.reasoningTokens + 5)
+    assert.equal(multiRun.graph.rootId, multiRun.id)
+    assert.equal(multiRun.graph.nodes.length, 2)
+    assert.equal(multiRun.graph.edges.length, 1)
+    assert.equal(multiRun.graph.edges[0].from, multiRun.id)
+    assert.equal(multiRun.graph.edges[0].to, multiRun.subagents.items[0].id)
+
+    // 2. Offline inspect automatically exposes subagents and DAG graph from persisted subagent/catalog
+    const inspected = runCliJson(['inspect', '--id', multiRun.id], { cwd: sb.root, env })
+    assert.equal(inspected.subagents.count, 1)
+    assert.equal(inspected.subagents.items[0].name, 'worker')
+    assert.equal(inspected.subagents.items[0].steps, 2)
+    assert.equal(inspected.subagents.items[0].provider, undefined)
+    assert.equal(inspected.subagents.items[0].mode, 'continuable')
+    assert.equal(inspected.graph.nodes.length, 2)
+    assert.equal(inspected.graph.edges.length, 1)
+
+    // Regression [P1]: inspect --event inside inherited prefix excludes inherited events
+    const inspectedEarly = runCliJson(['inspect', '--id', multiRun.id, '--event', '0', '--tree'], { cwd: sb.root, env })
+    assert.equal(inspectedEarly.subagents.count, 0)
+    assert.equal(inspectedEarly.graph.nodes[0].steps, 0)
+
+    // Regression [P1]: branch forked AFTER a delegation must not report the parent's delegated subagent in inspect
+    const delegatedRec = runCliJson(['record', 'DELEGATE_SUBAGENT'], { cwd: sb.source, env })
+    assert.equal(delegatedRec.status, 'completed')
+    const postDelegateCp = delegatedRec.checkpoints.filter(c => c.type === 'step/end').at(-1)
+    assert.ok(postDelegateCp)
+    const postBranch = runCliJson([
+      'run', '--id', delegatedRec.id, '--event', String(postDelegateCp.seq), '--max-steps', '1'
+    ], { cwd: sb.root, env })
+    assert.equal(postBranch.subagents.count, 0)
+    const postInspectAuto = runCliJson(['inspect', '--id', postBranch.id], { cwd: sb.root, env })
+    assert.equal(postInspectAuto.subagents, undefined)
+    const postInspectTree = runCliJson(['inspect', '--id', postBranch.id, '--tree'], { cwd: sb.root, env })
+    assert.equal(postInspectTree.subagents.count, 0)
+    assert.equal(postInspectTree.graph.nodes[0].steps, postBranch.steps)
+
+    // 3. --max-tree-steps caps combined root + local subagent steps
+    const capped = runCliJson([
+      'run', '--id', recorded.id, '--event', String(step1End.seq),
+      '--inject', 'DELEGATE_SUBAGENT',
+      '--max-steps', '10',
+      '--max-tree-steps', '2'
+    ], { cwd: sb.root, env })
+    assert.equal(capped.status, 'step_limit')
+    assert.equal(capped.limitScope, 'tree')
+    assert.ok(capped.tree.steps <= 2)
+
+    // 4. compare single-agent baseline vs multi-agent treatment emits treeDelta and pipes cleanly into dsh-eval
+    const cmp = runCliJson([
+      'compare', '--id', recorded.id, '--event', String(step1End.seq),
+      '--name', 'delegated', '--inject', 'DELEGATE_SUBAGENT',
+      '--max-steps', '5', '--max-tree-steps', '10'
+    ], { cwd: sb.root, env })
+    assert.equal(cmp.comparison.deltas[0].treeDelta.subagentCountDelta, 1)
+    assert.ok(cmp.comparison.deltas[0].treeDelta.stepsDelta > 0)
+    assert.ok(cmp.comparison.deltas[0].treeDelta.usageDelta.outputTokens > 0)
+
+    const evalCli = resolve(repoDir, '..', 'eval', 'cli.mjs')
+    if (existsSync(evalCli)) {
+      const specPath = join(sb.root, 'eval.yaml')
+      writeFileSync(specPath, [
+        'version: 1',
+        'task: subagent-smoke',
+        'evaluators:',
+        '  - id: completed',
+        '    type: metric',
+        '    field: status',
+        '    equals: completed',
+        '    required: true',
+        '  - id: tree-out',
+        '    type: metric',
+        '    field: tree.usage.outputTokens',
+        '    max: 50',
+        '    required: true'
+      ].join('\n') + '\n')
+      const evalRes = spawnSync(process.execPath, [evalCli, 'compare', '--result', '-', '--spec', specPath], {
+        input: JSON.stringify(cmp), encoding: 'utf8'
+      })
+      assert.equal(evalRes.status, 0, evalRes.stderr || evalRes.stdout)
+      const evalBody = JSON.parse(evalRes.stdout)
+      assert.equal(evalBody.verdict.status, 'pass')
+      assert.equal(evalBody.comparisons[0].resourceDeltas.subagentCount, 1)
+      assert.ok(evalBody.comparisons[0].resourceDeltas.tree.usage.outputTokens > 0)
+    }
+  } finally {
+    sb.cleanup()
+  }
+})

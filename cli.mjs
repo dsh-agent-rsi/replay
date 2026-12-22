@@ -17,27 +17,27 @@ const variantFields = ['inject', 'prompt', 'system', 'provider', 'model', 'reaso
 const actions = {
   record: ['prompt', 'store', 'account', 'permissionMode', 'approvalPolicy'],
   recorder: ['store', 'out', 'account'],
-  inspect: ['id', 'at', 'event', 'store', 'text'],
+  inspect: ['id', 'at', 'event', 'store', 'text', 'tree'],
   replay: ['id', 'at', 'event', 'turn', 'count', 'store', 'text'],
   fork: ['id', 'at', 'event', 'turn', 'store', 'out'],
-  run: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'account', ...variantFields],
-  compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'account', 'variants', 'name', 'repeats', ...variantFields]
+  run: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', ...variantFields],
+  compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', 'variants', 'name', 'repeats', ...variantFields]
 }
 
-const boolFields = new Set(['account', 'text'])
-const intFields = new Set(['count', 'turn', 'event', 'at', 'maxSteps', 'repeats'])
+const boolFields = new Set(['account', 'text', 'tree'])
+const intFields = new Set(['count', 'turn', 'event', 'at', 'maxSteps', 'maxTreeSteps', 'repeats'])
 const freeTextFields = new Set(['prompt', 'inject', 'system'])
-const armAllowedFields = new Set(['name', 'maxSteps', 'account', 'out', ...variantFields])
+const armAllowedFields = new Set(['name', 'maxSteps', 'maxTreeSteps', 'account', 'out', ...variantFields])
 
 const help = `dsh-replay (dsh-rsi-replay) ${pkg.version}
   record (<PROMPT> | --prompt TEXT) [--store DIR] [--account] [--permission-mode MODE] [--approval-policy ask|never]
   recorder --out PATCH.yml [--store DIR] [--account]
-  inspect --id ID [--event N] [--store DIR] [--text]
+  inspect --id ID [--event N] [--store DIR] [--text] [--tree]
   replay --id ID (--turn N | --event N) [--count N] [--store DIR] [--text]
   fork --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR]
-  run --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--account]
+  run --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--max-tree-steps N] [--account]
       [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE]
-  compare --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--account] [--repeats N]
+  compare --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--max-tree-steps N] [--account] [--repeats N]
       (--variants FILE | [--name LABEL] [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE])
   --json    Read one request from stdin. See PROTOCOL.md.
   --version Print version.
@@ -143,6 +143,7 @@ function normalizeArmList(rawList, { minArms = 2 } = {}) {
       name,
       variant: extractVariant(clean),
       ...(clean.maxSteps !== undefined && { maxSteps: clean.maxSteps }),
+      ...(clean.maxTreeSteps !== undefined && { maxTreeSteps: clean.maxTreeSteps }),
       ...(clean.account !== undefined && { account: clean.account }),
       ...(clean.out !== undefined && { out: clean.out })
     }
@@ -500,7 +501,7 @@ function runRecord(options) {
   })
 }
 
-function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account, variant, frozenPatch = null }) {
+function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, maxTreeSteps = null, account, variant, frozenPatch = null }) {
   const started = Date.now()
   const ownFreeze = !frozenPatch && variant?.patch ? prepareFrozenPatches([variant]) : null
   try {
@@ -531,6 +532,7 @@ function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, account,
       action: 'drive',
       branch,
       maxSteps: maxSteps ?? 1,
+      ...(maxTreeSteps != null && { maxTreeSteps }),
       ...(resolvedVariant && { variant: resolvedVariant })
     }, Boolean(account))
     const runStart = Date.now()
@@ -612,6 +614,7 @@ function runCompare(options, {
           store,
           explicitOut: armOut,
           maxSteps: arm.maxSteps ?? options.maxSteps ?? 1,
+          maxTreeSteps: arm.maxTreeSteps ?? options.maxTreeSteps ?? null,
           account: arm.account ?? options.account ?? false,
           variant: armVariant,
           frozenPatch
@@ -756,12 +759,14 @@ export function invoke(rawInput, deps = {}) {
       store,
       explicitOut,
       maxSteps: options.maxSteps ?? 1,
+      maxTreeSteps: options.maxTreeSteps ?? null,
       account: Boolean(options.account),
       variant: options.variant ?? null
     })
   }
 
   const config = { action, text: Boolean(options.text) }
+  if (action === 'inspect' && options.tree) config.tree = true
   if (action === 'replay') config.count = options.count ?? 1
   if (options.id != null) config.id = options.id
   if (at != null) config.at = at

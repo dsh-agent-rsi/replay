@@ -44,9 +44,67 @@ export function apply(ctx) {
     const tools = req.messages.filter(m => m.role === 'tool' || m.role === 'tool-result')
     const lastTool = tools.at(-1)
 
+    const allMessagesText = req.messages.map(m => flattenText(m.content)).join('\n')
     const wantsPrivate = lastUserText.includes('Check private file')
     const wantsWrite = allUserText.includes('WRITE_VARIANT_NOTE')
+    const wantsSubagent = allUserText.includes('DELEGATE_SUBAGENT')
+    const isSubagentWorker = req.messages.some(m => m.role === 'user' && flattenText(m.content).includes('SUBAGENT_WORKER_TASK'))
     const hasWritten = tools.some(t => JSON.stringify(t.content).includes('variant-note.txt'))
+    const hasDelegated = tools.some(t => JSON.stringify(t.content).includes('started subagent'))
+    const hasSubagentResult = allMessagesText.includes('worker-verified-result')
+
+    if (isSubagentWorker) {
+      if (!lastTool) {
+        const args = JSON.stringify({ file_path: 'example.txt' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'sub-read', name: 'read', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'sub-read', name: 'read', arguments: args } }
+        yield { type: 'usage', usage: { inputTokens: 7, outputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, reasoningTokens: 2 } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      const text = 'worker-verified-result'
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'usage', usage: { inputTokens: 9, outputTokens: 4, cacheReadTokens: 1, cacheWriteTokens: 0, reasoningTokens: 3 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
+
+    if (wantsSubagent && !hasDelegated) {
+      const args = JSON.stringify({
+        description: 'Verify example file',
+        name: 'worker',
+        prompt: 'SUBAGENT_WORKER_TASK: read example.txt and return verification token.'
+      })
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: 'call-subagent', name: 'subagent', argumentsDelta: args }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call-subagent', name: 'subagent', arguments: args } }
+      yield { type: 'usage', usage: { inputTokens: 11, outputTokens: 5, cacheReadTokens: 2, cacheWriteTokens: 0, reasoningTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    }
+
+    if (wantsSubagent && hasDelegated && !hasSubagentResult) {
+      const text = 'delegated and waiting'
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'usage', usage: { inputTokens: 8, outputTokens: 2, cacheReadTokens: 2, cacheWriteTokens: 0, reasoningTokens: 0 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
+
+    if (wantsSubagent && hasSubagentResult) {
+      const text = 'synthesized: worker-verified-result'
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'usage', usage: { inputTokens: 12, outputTokens: 6, cacheReadTokens: 2, cacheWriteTokens: 0, reasoningTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
 
     if (!lastTool && !wantsPrivate && !wantsWrite) {
       if (users.length !== 1 || !allUserText.includes('Check the first version'))
