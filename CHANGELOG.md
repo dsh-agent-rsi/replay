@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Added
 - Multi-agent full-tree accounting (`subagents`, `tree`) and execution DAG skeleton (`graph: { rootId, nodes, edges }` with optional `startTree`/`endTree` Git tree SHAs and conservative non-ancestor `concurrentWriters`), keeping top-level `steps`, `modelCalls`, `toolCalls`, `toolErrors`, `usage`, and `scope: "root_agent"` strictly backwards-compatible with JSON v1.
 - Separate `provider` (live activation provider name) and `mode` (catalog mode) fields on `subagents.items`, with strict `null` usage propagation (`accountingComplete: false` on missing logs, retries, or unprojected external children).
@@ -22,6 +24,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Aligned `run`/`compare` completion waiting with `dsh headless` (`agent.whenIdle()` + `subagents?.waitForTreeWork(agent)`) so asynchronous subagents settle before the branch exits, and drained descendants safely in `finally`.
 - Released reserved `agent/pre-step` budget slots when downstream middleware throws, aligned child stop-reason handling with DSH `SubagentStopReasonMap`, and preserved genuine root terminal outcomes when a tree cap fires only on a child.
 - Included `tree.mjs` in `package.json` `files` so packed npm tarballs and `dsh plugin add` installs work standalone.
+- Hardened Windows `.cmd`/`.bat` shim parsing and backslash-before-percent (`\%`) quoting in `cli.mjs`.
+- Isolated temporary Git test repositories from global `commit.gpgSign=true` and switched Windows symlink test to a sibling directory junction in `selection.test.mjs`.
 
 ## [0.1.5] - 2026-12-22
 

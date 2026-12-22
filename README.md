@@ -128,7 +128,7 @@ dsh-replay compare --id "$ID" --event "$CUT" --variants variants.json --max-step
 | `run --event` | At a first-step start, rerun the turn. At a step end, continue (or inject) after that step |
 | `compare` | Run baseline + variant arms from the same checkpoint and compute metric and workspace diffs |
 
-`--max-steps` defaults to 1 and applies to the root agent only; pass `--max-tree-steps N` to cap combined root + in-process local subagent steps (external out-of-process subagents are not intercepted). A step can include retries and several tools. `run` / `compare` keep top-level metrics root-scoped and attach additive `subagents`, `tree`, and DAG `graph` summaries (`inspect --tree` reads them offline from `subagent/catalog`). Check `status`, `toolErrors` and `finalText` before using a result. A completed model turn alone does not establish task success.
+`--max-steps` defaults to 1 and applies to the root agent only; pass `--max-tree-steps N` to cap combined root + in-process local subagent steps (external out-of-process subagents are not intercepted). A step can include retries and several tools. `run` / `compare` keep top-level metrics root-scoped and attach additive `subagents`, `tree`, and DAG `graph` summaries (`inspect --tree` reads them offline from `subagent/catalog`). `record` also captures `subagentCheckpoints` for isolated turn-start replay (`validity: "isolated_subagent_start"`), and `subagents.items[]` includes fail-closed `writeActivity`, `workspaceAttribution`, and refined `concurrentWriters` flags. Check `status`, `toolErrors` and `finalText` before using a result. A completed model turn alone does not establish task success.
 
 ## Reproducibility limits
 

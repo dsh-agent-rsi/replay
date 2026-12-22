@@ -128,7 +128,7 @@ dsh-replay compare --id "$ID" --event "$CUT" --variants variants.json --max-step
 | `run --event` | 首步开始位置会重跑该轮，步骤结束位置会从该步之后继续（或注入提示） |
 | `compare` | 从同一切点运行基线与多个变体臂，并计算指标与工作区差异 |
 
-`--max-steps` 默认是 1，仅限制主 Agent 的执行步数；如需限制主 Agent 与进程内本地子 Agent 的合计步数，请传入 `--max-tree-steps N`（进程外子 Agent 不受拦截）。单步可以包含多次模型重试和多个工具调用。`run` / `compare` 保持顶层指标为主 Agent 口径，并附加 `subagents`、`tree` 与执行 DAG `graph`（`inspect --tree` 可从 `subagent/catalog` 离线读取）。务必检查 `status`、`toolErrors` 和 `finalText`。即使一轮已完成，也需要独立验证任务是否成功。
+`--max-steps` 默认是 1，仅限制主 Agent 的执行步数；如需限制主 Agent 与进程内本地子 Agent 的合计步数，请传入 `--max-tree-steps N`（进程外子 Agent 不受拦截）。单步可以包含多次模型重试和多个工具调用。`run` / `compare` 保持顶层指标为主 Agent 口径，并附加 `subagents`、`tree` 与执行 DAG `graph`（`inspect --tree` 可从 `subagent/catalog` 离线读取）。`record` 同时采集 `subagentCheckpoints` 以支持子代理隔离重放（`validity: "isolated_subagent_start"`），`subagents.items[]` 附带 fail-closed 的 `writeActivity`、`workspaceAttribution` 与精细化的 `concurrentWriters` 标记。务必检查 `status`、`toolErrors` 和 `finalText`。即使一轮已完成，也需要独立验证任务是否成功。
 
 ## 复现边界
 
