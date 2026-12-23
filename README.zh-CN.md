@@ -60,13 +60,18 @@ dsh plugin --profile headless add @dsh-agent-rsi/replay
 
 ## 录制一次任务
 
-在可信的小型 Git 仓库根目录执行。快照默认保存在仓库之外的 `$DSH_HOME/replay-stores/<repo-hash>`（也可用 `--store` 或 `DSH_REPLAY_STORE` 覆盖）：
+在可信的小型 Git 仓库根目录执行。快照默认保存在仓库之外的 `$DSH_HOME/replay-stores/<repo-hash>`（也可用 `--store` 或 `DSH_REPLAY_STORE` 覆盖）。批量录制多类基准或合成数据时，可传入 `--project <name>`（及可选 `--task <id>`），自动将快照库、录制索引与分支目录隔离在 `DSH_REPLAY_PROJECTS_DIR`（默认 `$DSH_HOME/replay-projects/<project>/`）下：
 
 ```bash
 dsh-replay record "读取一次 README.md，只返回第一个标题。"
+
+# 按 project 分组录制与查询索引（v0.2.1+）
+dsh-replay record --project bench-a --task readme-heading "读取一次 README.md，只返回第一个标题。"
+dsh-replay list
+dsh-replay list --project bench-a --task readme-heading
 ```
 
-该命令会自动以录制模式启动 `dsh headless`，在每轮首个 `step/start` 和每个 `step/end` 保存快照，并在标准输出返回单个 JSON，包含会话 `id`、`store`、`finalText` 以及 `checkpoints` 列表。保存失败会记录在 `missingCheckpoints` 中，原任务仍可继续。
+该命令会自动以录制模式启动 `dsh headless`，在每轮首个 `step/start` 和每个 `step/end` 保存快照，并在标准输出返回单个 JSON，包含会话 `id`、`store`、`finalText` 以及 `checkpoints` 列表（使用 `--project` 时额外返回 `project`、`task` 和 `recordFile`）。保存失败会记录在 `missingCheckpoints` 中，原任务仍可继续。
 
 **如果使用桌面版已登录的 DeepSeek 账号**，直接给 `record` 和 `run` 加上 `--account` 即可（会为本次调用启用账号服务并选择 `deepseek-flash`，不会写入令牌）：
 
@@ -82,11 +87,13 @@ dsh-replay record --account "读取一次 README.md，只返回第一个标题�
 dsh-replay replay --id "$ID" --turn 1 --count 1 --text
 dsh-replay replay --id "$ID" --event 0 --count 5
 dsh-replay inspect --id "$ID"
+# 若会话录制在某个 project 下，请传入 --project：
+dsh-replay inspect --id "$ID" --project bench-a --tree
 ```
 
-Turn 从 1 开始，Event 从 0 开始，读取范围包含起点。省略 `--store` 时，`inspect` 和 `replay` 会自动查找该会话对应的默认快照目录；已有会话即使没有快照也可查看。`--text` 会输出消息和工具结果中的文本，可能包含敏感内容。
+Turn 从 1 开始，Event 从 0 开始，读取范围包含起点。省略 `--store` 时，`inspect` 和 `replay` 会自动查找该会话对应的默认快照目录（传 `--project` 时自动定位项目库）；已有会话即使没有快照也可查看。`--text` 会输出消息和工具结果中的文本，可能包含敏感内容。
 
-选择一个已有快照（`hasSnapshot: true`）的事件进行分叉或重跑。省略 `--out` 时，会自动在 `$DSH_HOME/replay-branches/` 下创建全新目录；若显式指定 `--out`，该目录必须尚未创建、其父目录已存在，且位于源仓库和快照目录之外。
+选择一个已有快照（`hasSnapshot: true`）的事件进行分叉或重跑。省略 `--out` 时，会自动在 `$DSH_HOME/replay-branches/`（或项目模式下的 `<projectsDir>/<project>/branches/`）下创建全新目录；若显式指定 `--out`，该目录必须尚未创建、其父目录已存在，且位于源仓库和快照目录之外。
 
 ```bash
 dsh-replay fork --id "$ID" --event "$CUT"
@@ -119,9 +126,10 @@ dsh-replay compare --id "$ID" --event "$CUT" --variants variants.json --max-step
 
 | 操作 | 结果 |
 | --- | --- |
-| `record` | 一键以录制模式运行 `dsh headless`，返回会话 ID 与快照列表 |
+| `record` | 一键以录制模式运行 `dsh headless`，返回会话 ID 与快照列表（支持 `--project` 与 `--task`） |
 | `recorder` | 生成独立的 Cordis patch 文件，供手动 `dsh headless --patch` 使用 |
-| `inspect` | 读取从开头到指定事件的前缀，可附带快照标记 |
+| `list` | 列出已录制的 project 列表或指定 `--project` 下的会话索引（可按 `--task` 过滤），不调用模型 |
+| `inspect` | 读取从开头到指定事件的前缀，可附带快照标记（支持 `--project`、`--tree`） |
 | `replay` | 定量读取历史事件或轮次，不调用模型 |
 | `fork` | 恢复 Git 工作区，保存子会话，不调用模型 |
 | `run --turn` | 从该轮第一步开始时的快照，重新提交（或注入/替换）用户输入 |
