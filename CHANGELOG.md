@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Added
+- First-class `--project <name>` support (`projects.mjs`) with isolated per-project stores (`<projectsDir>/<project>/stores/<repo-hash>`), default branch checkouts (`<projectsDir>/<project>/branches/`), and concurrency-safe atomic per-session recording indices (`<projectsDir>/<project>/records/<safe-id>.json`, `mode: 0o600`), configurable via absolute `DSH_REPLAY_PROJECTS_DIR` (default `$DSH_HOME/replay-projects`).
+- Optional `--task <ID>` label on `record` and `list` (confined to `record`/`list` so it never collides with `eval`'s spec-derived `task`), plus strict lowercase 32-char Windows-safe project ID validation and `outside(root, projectDir)` worktree protection.
+- New read-only `dsh-replay list [--project <NAME> [--task <ID>]]` JSON v1 action reporting projects, sorted recording summaries (excluding `finalText`), and bounded `corruptFiles` reasons (`invalid_json` | `invalid_record` | `id_mismatch`).
+- Verified project membership checks on consuming actions (`inspect`, `replay`, `fork`, `run`, `compare`) matching both root and recorded `subagentCheckpoints`/`missingCheckpoints` session IDs strictly in `cli.mjs` (keeping `plugin.mjs` project-unaware), plus a helpful missing-snapshot hint when `--project`/`--store` is omitted.
+
 ### Fixed
 - Replaced `git clone --branch <s-64hex-seq>` in `restore()` with `git init` + `git fetch` (via `file://` URL) + `git checkout -B replay FETCH_HEAD` (removing `FETCH_HEAD` afterward) and persisted `core.longpaths=true` in newly created bare snapshot stores and restored checkouts. Eliminates ~85 characters of Git ref/lockfile path overhead (`refs/remotes/origin/s-<64hex>-<seq>.lock`) to prevent Windows `update_ref failed` errors on deep output/archive directories.
 

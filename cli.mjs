@@ -6,6 +6,20 @@ import { tmpdir } from 'node:os'
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { attachWorkspaceDiffs, buildComparison } from './compare.mjs'
+import {
+  canonicalPath,
+  findProjectSession,
+  listProjects,
+  projectBranchOut,
+  projectStore,
+  readProjectRecords,
+  resolveProjectDir,
+  resolveProjectsDir,
+  summarizeProjectRecord,
+  validateProjectName,
+  validateTaskId,
+  writeProjectRecord
+} from './projects.mjs'
 import { defaultStore, gitRoot, NOT_RESTORED, outside, realpath, samePath } from './snapshots.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
@@ -15,13 +29,14 @@ const MAX_REPEATS = 20
 const MAX_EXPANDED_ARMS = 50
 const variantFields = ['inject', 'prompt', 'system', 'provider', 'model', 'reasoningEffort', 'patch']
 const actions = {
-  record: ['prompt', 'store', 'account', 'permissionMode', 'approvalPolicy'],
+  record: ['prompt', 'store', 'account', 'permissionMode', 'approvalPolicy', 'project', 'task'],
   recorder: ['store', 'out', 'account'],
-  inspect: ['id', 'at', 'event', 'store', 'text', 'tree'],
-  replay: ['id', 'at', 'event', 'turn', 'count', 'store', 'text'],
-  fork: ['id', 'at', 'event', 'turn', 'store', 'out'],
-  run: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', ...variantFields],
-  compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', 'variants', 'name', 'repeats', ...variantFields]
+  list: ['project', 'task'],
+  inspect: ['id', 'at', 'event', 'store', 'text', 'tree', 'project'],
+  replay: ['id', 'at', 'event', 'turn', 'count', 'store', 'text', 'project'],
+  fork: ['id', 'at', 'event', 'turn', 'store', 'out', 'project'],
+  run: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', 'project', ...variantFields],
+  compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', 'variants', 'name', 'repeats', 'project', ...variantFields]
 }
 
 const boolFields = new Set(['account', 'text', 'tree'])
@@ -30,19 +45,21 @@ const freeTextFields = new Set(['prompt', 'inject', 'system'])
 const armAllowedFields = new Set(['name', 'maxSteps', 'maxTreeSteps', 'account', 'out', ...variantFields])
 
 const help = `dsh-replay (dsh-rsi-replay) ${pkg.version}
-  record (<PROMPT> | --prompt TEXT) [--store DIR] [--account] [--permission-mode MODE] [--approval-policy ask|never]
+  record (<PROMPT> | --prompt TEXT) [--project NAME] [--task ID] [--store DIR] [--account] [--permission-mode MODE] [--approval-policy ask|never]
   recorder --out PATCH.yml [--store DIR] [--account]
-  inspect --id ID [--event N] [--store DIR] [--text] [--tree]
-  replay --id ID (--turn N | --event N) [--count N] [--store DIR] [--text]
-  fork --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR]
-  run --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--max-tree-steps N] [--account]
+  list [--project NAME [--task ID]]
+  inspect --id ID [--project NAME] [--event N] [--store DIR] [--text] [--tree]
+  replay --id ID [--project NAME] (--turn N | --event N) [--count N] [--store DIR] [--text]
+  fork --id ID [--project NAME] (--turn N | --event N) [--store DIR] [--out NEW_DIR]
+  run --id ID [--project NAME] (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--max-tree-steps N] [--account]
       [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE]
-  compare --id ID (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--max-tree-steps N] [--account] [--repeats N]
+  compare --id ID [--project NAME] (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--max-tree-steps N] [--account] [--repeats N]
       (--variants FILE | [--name LABEL] [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE])
   --json    Read one request from stdin. See PROTOCOL.md.
   --version Print version.
-Store defaults to DSH_REPLAY_STORE or $DSH_HOME/replay-stores/<repo-hash>.
-Branch --out defaults to a fresh directory under $DSH_HOME/replay-branches/.
+Store defaults to DSH_REPLAY_STORE or $DSH_HOME/replay-stores/<repo-hash> (or <projectsDir>/<project>/stores/<repo-hash> when --project is set).
+Branch --out defaults to a fresh directory under $DSH_HOME/replay-branches/ (or <projectsDir>/<project>/branches/ when --project is set).
+Projects root defaults to DSH_REPLAY_PROJECTS_DIR or $DSH_HOME/replay-projects.
 Only record, run and compare invoke a model and may execute real tools. Default count and max-steps are 1.`
 
 export function parseArgs(args) {
@@ -103,6 +120,8 @@ function validateField(field, value) {
       throw new Error('Invalid value for ' + field)
     return value
   }
+  if (field === 'project') return validateProjectName(value)
+  if (field === 'task') return validateTaskId(value)
   if (field === 'approvalPolicy') {
     if (value !== 'ask' && value !== 'never') throw new Error('Invalid value for approvalPolicy')
     return value
@@ -178,7 +197,8 @@ export function validateInput(input) {
   const { action, ...options } = input
   const required = action === 'record' ? ['prompt']
     : action === 'recorder' ? ['out']
-      : ['id']
+      : action === 'list' ? []
+        : ['id']
   for (const key of required) {
     if (!Object.hasOwn(options, key)) throw new Error('Missing option ' + key)
   }
@@ -201,6 +221,10 @@ export function validateInput(input) {
       continue
     }
     clean[field] = validateField(field, value)
+  }
+
+  if ((action === 'list' || action === 'record') && clean.task !== undefined && !clean.project) {
+    throw new Error('Option "task" requires "project"')
   }
 
   if (action === 'run') {
@@ -430,11 +454,78 @@ function runDshAction(action, patch, { cwd, extraPatches = [] } = {}) {
   })
 }
 
+function attachMissingSnapshotHint(err, { hasStore, hasProject }) {
+  if (!hasStore && !hasProject && err?.message === 'No Git snapshot for this event') {
+    const wrapped = new Error('No Git snapshot for this event. If this session was recorded under a project, pass --project <name> or --store <dir>.')
+    if (err.payload !== undefined) wrapped.payload = err.payload
+    return wrapped
+  }
+  return err
+}
+
+function resolveConsumingProjectContext(options) {
+  if (!options.project) {
+    return {
+      project: null,
+      projectsDir: null,
+      store: options.store ? resolve(options.store) : resolveEnvStore()
+    }
+  }
+  const projectsDir = resolveProjectsDir()
+  const match = findProjectSession(options.project, options.id, projectsDir)
+  if (!match) {
+    throw new Error(`Session ${options.id} is not recorded in project ${options.project}`)
+  }
+  const store = options.store ? resolve(options.store) : match.record.store
+  return { project: options.project, projectsDir, store }
+}
+
+function runList(options) {
+  const projectsDir = resolveProjectsDir()
+  if (!options.project) {
+    const { projects } = listProjects(projectsDir)
+    return {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/replay',
+      engineVersion: pkg.version,
+      action: 'list',
+      projectsDir,
+      projects
+    }
+  }
+  const { projectDir, records, corruptFiles } = readProjectRecords(options.project, projectsDir)
+  const filtered = options.task
+    ? records.filter(entry => entry.record.task === options.task)
+    : records
+  const recordings = filtered.map(entry => summarizeProjectRecord(entry.record, entry.recordFile))
+  return {
+    schemaVersion: 1,
+    producer: 'dsh-agent-rsi/replay',
+    engineVersion: pkg.version,
+    action: 'list',
+    projectsDir,
+    project: options.project,
+    projectDir,
+    count: recordings.length,
+    corruptFiles,
+    recordings
+  }
+}
+
 function runRecord(options) {
   const started = Date.now()
   const root = resolveRepoRoot()
-  const store = options.store ? resolve(options.store) : (resolveEnvStore() || defaultStore(root))
-  outside(root, store)
+  const project = options.project ?? null
+  const projectsDir = project ? resolveProjectsDir() : null
+  let store
+  if (project) {
+    const projectDir = resolveProjectDir(project, projectsDir)
+    outside(root, canonicalPath(projectDir))
+    store = options.store ? resolve(options.store) : projectStore(root, project, projectsDir)
+  } else {
+    store = options.store ? resolve(options.store) : (resolveEnvStore() || defaultStore(root))
+  }
+  outside(root, canonicalPath(store))
   const patch = buildPatch('record', { action: 'recorder', root, store }, Boolean(options.account))
   return withTempPatch(patch, tmp => {
     const args = ['headless', '--patch', tmp, '--json']
@@ -483,16 +574,23 @@ function runRecord(options) {
 
     if (child.status !== 0) {
       const detail = streamError || extractStderrError(child.stderr) || `DSH exited with ${child.status}`
-      throw new Error(sessionId ? `${detail} (session: ${sessionId})` : detail)
+      const meta = [
+        sessionId && `session: ${sessionId}`,
+        project && `project: ${project}`,
+        project && `store: ${store}`
+      ].filter(Boolean).join(', ')
+      throw new Error(meta ? `${detail} (${meta})` : detail)
     }
     if (!sessionId) throw new Error('DSH did not report a session ID')
 
     const finished = Date.now()
-    return {
+    const payload = {
       schemaVersion: 1,
       producer: 'dsh-agent-rsi/replay',
       engineVersion: pkg.version,
       action: 'record',
+      ...(project && { project }),
+      ...(options.task && { task: options.task }),
       id: sessionId,
       store,
       root,
@@ -506,10 +604,19 @@ function runRecord(options) {
       finishedAt: new Date(finished).toISOString(),
       timing: { totalMs: finished - started }
     }
+    if (project) {
+      try {
+        const recordFile = writeProjectRecord(project, payload, projectsDir)
+        return { ...payload, recordFile }
+      } catch (err) {
+        throw new Error(`Failed to save project record for session ${sessionId} in project ${project}: ${err.message}`)
+      }
+    }
+    return payload
   })
 }
 
-function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, maxTreeSteps = null, account, variant, frozenPatch = null }) {
+function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, maxTreeSteps = null, account, variant, frozenPatch = null, project = null }) {
   const started = Date.now()
   const ownFreeze = !frozenPatch && variant?.patch ? prepareFrozenPatches([variant]) : null
   try {
@@ -531,7 +638,12 @@ function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, maxTreeS
     }
     const forkPatch = buildPatch('run', forkConfig, Boolean(account))
     const forkStart = Date.now()
-    const branch = runDshAction('run', forkPatch)
+    let branch
+    try {
+      branch = runDshAction('run', forkPatch)
+    } catch (err) {
+      throw attachMissingSnapshotHint(err, { hasStore: Boolean(store), hasProject: Boolean(project) })
+    }
     const forkMs = Date.now() - forkStart
     if (branch.status !== 'forked' || (explicitOut && !samePath(branch.cwd, explicitOut)))
       throw new Error('Unexpected fork result')
@@ -552,6 +664,7 @@ function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, maxTreeS
     const runMs = finished - runStart
     return {
       ...result,
+      ...(project && { project }),
       engineVersion: pkg.version,
       startedAt: new Date(started).toISOString(),
       finishedAt: new Date(finished).toISOString(),
@@ -562,10 +675,11 @@ function executeBranchRun({ id, at, turn, store, explicitOut, maxSteps, maxTreeS
   }
 }
 
-function formatArmOutput(a) {
+function formatArmOutput(a, project = null) {
   return {
     name: a.name,
     ...(a.group && { group: a.group, repeat: a.repeat }),
+    ...(project && !a.result?.project && { project }),
     variant: a.variant,
     ...a.result,
     ...(a.workspaceDiff !== undefined && { workspaceDiff: a.workspaceDiff })
@@ -580,6 +694,7 @@ function runCompare(options, {
 } = {}) {
   const started = Date.now()
   const repeats = options.repeats ?? 1
+  const { project, projectsDir, store } = resolveConsumingProjectContext(options)
   let armsSpec = options.variants
   if (options.variantsFile) {
     const filePath = resolve(options.variantsFile)
@@ -597,9 +712,8 @@ function runCompare(options, {
       for (const entry of frozen.map.values()) validatePatch(entry)
     }
 
-    const store = options.store ? resolve(options.store) : resolveEnvStore()
     const at = options.at ?? options.event
-    const outRoot = options.out ? resolve(options.out) : null
+    const outRoot = options.out ? resolve(options.out) : (project ? projectBranchOut(options.id, project, projectsDir) : null)
     if (outRoot) mkdirSync(outRoot)
     const progressFile = outRoot ? join(outRoot, '.replay-progress.json') : null
 
@@ -625,7 +739,8 @@ function runCompare(options, {
           maxTreeSteps: arm.maxTreeSteps ?? options.maxTreeSteps ?? null,
           account: arm.account ?? options.account ?? false,
           variant: armVariant,
-          frozenPatch
+          frozenPatch,
+          ...(project && { project })
         })
         executed[idx] = {
           name: arm.name,
@@ -640,17 +755,19 @@ function runCompare(options, {
             producer: 'dsh-agent-rsi/replay',
             engineVersion: pkg.version,
             action: 'compare',
+            ...(project && { project }),
             partial: true,
             parent: options.id,
             startedAt: new Date(started).toISOString(),
             updatedAt: new Date().toISOString(),
             completedCount: done.length,
             totalArms: armsSpec.length,
-            completedArms: done.map(formatArmOutput),
+            completedArms: done.map(a => formatArmOutput(a, project)),
             pendingArms: order.slice(stepIdx + 1).map(i => armsSpec[i].name)
           }, null, 2), 'utf8')
         }
       } catch (err) {
+        const wrappedErr = attachMissingSnapshotHint(err, { hasStore: Boolean(store), hasProject: Boolean(project) })
         const completedRaw = executed.filter(Boolean)
         const diffStart = Date.now()
         let completedWithDiffs = completedRaw
@@ -671,6 +788,7 @@ function runCompare(options, {
           producer: 'dsh-agent-rsi/replay',
           engineVersion: pkg.version,
           action: 'compare',
+          ...(project && { project }),
           partial: true,
           parent: options.id,
           ...(first && {
@@ -686,20 +804,20 @@ function runCompare(options, {
           startedAt: new Date(started).toISOString(),
           finishedAt: new Date(finished).toISOString(),
           timing: { forkMs, runMs, diffMs, totalMs: finished - started },
-          completedArms: completedWithDiffs.map(formatArmOutput),
+          completedArms: completedWithDiffs.map(a => formatArmOutput(a, project)),
           failedArm: {
             name: arm.name,
             ...(arm.group && { group: arm.group, repeat: arm.repeat }),
             variant: armVariant,
-            error: err.message
+            error: wrappedErr.message
           },
           pendingArms: order.slice(stepIdx + 1).map(i => armsSpec[i].name),
           ...(partialComparison && { comparison: partialComparison })
         }
         if (progressFile) {
-          writeFileSync(progressFile, JSON.stringify({ ...partialPayload, error: { message: err.message } }, null, 2), 'utf8')
+          writeFileSync(progressFile, JSON.stringify({ ...partialPayload, error: { message: wrappedErr.message } }, null, 2), 'utf8')
         }
-        const failure = new Error(err.message)
+        const failure = new Error(wrappedErr.message)
         failure.payload = partialPayload
         throw failure
       }
@@ -719,6 +837,7 @@ function runCompare(options, {
       producer: 'dsh-agent-rsi/replay',
       engineVersion: pkg.version,
       action: 'compare',
+      ...(project && { project }),
       parent: options.id,
       at: first.at,
       boundary: first.boundary,
@@ -731,7 +850,7 @@ function runCompare(options, {
       startedAt: new Date(started).toISOString(),
       finishedAt: new Date(finished).toISOString(),
       timing: { forkMs, runMs, diffMs, totalMs: finished - started },
-      arms: arms.map(formatArmOutput),
+      arms: arms.map(a => formatArmOutput(a, project)),
       comparison
     }
   } finally {
@@ -744,6 +863,8 @@ export function invoke(rawInput, deps = {}) {
 
   if (action === 'record') return runRecord(options)
 
+  if (action === 'list') return runList(options)
+
   if (action === 'recorder') {
     const root = options.store ? process.cwd() : resolveRepoRoot()
     const store = options.store ? resolve(options.store) : (resolveEnvStore() || defaultStore(root))
@@ -755,9 +876,11 @@ export function invoke(rawInput, deps = {}) {
 
   if (action === 'compare') return runCompare(options, deps)
 
-  const store = options.store ? resolve(options.store) : resolveEnvStore()
+  const { project, projectsDir, store } = resolveConsumingProjectContext(options)
   const at = options.at ?? options.event
-  const explicitOut = options.out ? resolve(options.out) : null
+  const explicitOut = options.out
+    ? resolve(options.out)
+    : ((action === 'fork' || action === 'run') && project ? projectBranchOut(options.id, project, projectsDir) : null)
 
   if (action === 'run') {
     return executeBranchRun({
@@ -769,7 +892,8 @@ export function invoke(rawInput, deps = {}) {
       maxSteps: options.maxSteps ?? 1,
       maxTreeSteps: options.maxTreeSteps ?? null,
       account: Boolean(options.account),
-      variant: options.variant ?? null
+      variant: options.variant ?? null,
+      project
     })
   }
 
@@ -783,7 +907,15 @@ export function invoke(rawInput, deps = {}) {
   if (explicitOut) config.out = explicitOut
 
   const patch = buildPatch(action, config, Boolean(options.account))
-  return runDshAction(action, patch)
+  let res
+  try {
+    res = runDshAction(action, patch)
+  } catch (err) {
+    throw action === 'fork'
+      ? attachMissingSnapshotHint(err, { hasStore: Boolean(store), hasProject: Boolean(project) })
+      : err
+  }
+  return project ? { ...res, project } : res
 }
 
 const isMain = Boolean(process.argv[1] && existsSync(process.argv[1]) &&

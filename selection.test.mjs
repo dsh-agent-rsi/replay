@@ -1498,7 +1498,297 @@ test('restore avoids long snapshot remote refs, persists core.longpaths, handles
   }
 })
 
+test('project validation enforces lowercase, 32-char limit, no trailing dot, and rejects Windows reserved names', async () => {
+  const { validateProjectName, validateTaskId, safeRecordFilename, resolveProjectsDir } = await import('./projects.mjs')
 
+  assert.equal(validateProjectName('a'), 'a')
+  assert.equal(validateProjectName('synth-multiagent_v0.2'), 'synth-multiagent_v0.2')
+  assert.equal(validateProjectName('a'.repeat(32)), 'a'.repeat(32))
+  assert.throws(() => validateProjectName('a'.repeat(33)), /Invalid project/)
+  assert.throws(() => validateProjectName('UpperCase'), /Invalid project/)
+  assert.throws(() => validateProjectName('trailing.'), /Invalid project/)
+  assert.throws(() => validateProjectName('.leading'), /Invalid project/)
+  for (const reserved of ['con', 'prn', 'aux', 'nul', 'com1', 'com9', 'lpt1', 'lpt9', 'con.txt', 'nul.1']) {
+    assert.throws(() => validateProjectName(reserved), /Invalid project/, `expected ${reserved} to fail`)
+  }
 
+  assert.equal(validateTaskId('Task-01.a_b'), 'Task-01.a_b')
+  assert.throws(() => validateTaskId(''), /Invalid task/)
+  assert.throws(() => validateTaskId('a'.repeat(65)), /Invalid task/)
 
+  assert.equal(safeRecordFilename('session-abc-123'), 'session-abc-123.json')
+  assert.match(safeRecordFilename('con'), /^[a-f0-9]{32}\.json$/)
+  assert.match(safeRecordFilename('bad/path:id'), /^[a-f0-9]{32}\.json$/)
 
+  const prev = process.env.DSH_REPLAY_PROJECTS_DIR
+  try {
+    process.env.DSH_REPLAY_PROJECTS_DIR = 'relative/dir'
+    assert.throws(() => resolveProjectsDir(), /absolute DSH_REPLAY_PROJECTS_DIR/)
+    assert.throws(() => resolveProjectsDir({ DSH_REPLAY_PROJECTS_DIR: '/tmp/bad\0dir' }), /absolute DSH_REPLAY_PROJECTS_DIR/)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_REPLAY_PROJECTS_DIR
+    else process.env.DSH_REPLAY_PROJECTS_DIR = prev
+  }
+})
+
+test('project records support atomic writes, root/subagent lookup, bounded corruptFiles, and list action', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const {
+    findProjectSession,
+    listProjects,
+    readProjectRecords,
+    writeProjectRecord
+  } = await import('./projects.mjs')
+  const { invoke, parseArgs, validateInput } = await import('./cli.mjs')
+
+  const base = mkdtempSync(join(tmpdir(), 'replay-projects-test-'))
+  const prevProjectsDir = process.env.DSH_REPLAY_PROJECTS_DIR
+  try {
+    const projectsDir = join(base, 'projects')
+    process.env.DSH_REPLAY_PROJECTS_DIR = projectsDir
+
+    // Missing projectsDir returns empty array (not error)
+    const emptyList = invoke({ action: 'list' })
+    assert.equal(emptyList.action, 'list')
+    assert.deepEqual(emptyList.projects, [])
+
+    // Missing named project throws explicit error
+    assert.throws(() => invoke({ action: 'list', project: 'missing-proj' }), /Project not found: missing-proj/)
+
+    // CLI parsing & validation rules
+    assert.throws(() => validateInput(parseArgs(['list', '--task', 't1'])), /requires "project"/)
+    assert.throws(() => validateInput(parseArgs(['record', 'hello', '--task', 't1'])), /requires "project"/)
+    assert.throws(() => validateInput(parseArgs(['recorder', '--out', 'p.yml', '--project', 'demo'])), /Unsupported option project/)
+    const parsedRec = validateInput(parseArgs(['record', 'hello', '--project', 'synth-speed', '--task', 'speed-01']))
+    assert.equal(parsedRec.options.project, 'synth-speed')
+    assert.equal(parsedRec.options.task, 'speed-01')
+
+    const customStore = join(base, 'custom-store')
+    const rec1 = {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/replay',
+      action: 'record',
+      project: 'synth-speed',
+      task: 'speed-02',
+      id: 'session-root-2',
+      store: customStore,
+      root: join(base, 'repo'),
+      status: 'completed',
+      reason: 'completed',
+      finalText: 'secret-output-snippet',
+      checkpoints: [{ seq: 1, type: 'step/start', turn: 1, step: 1 }],
+      subagentCheckpoints: [{ id: 'session-sub-2', parentSession: 'session-root-2', depth: 1, seq: 1 }],
+      missingCheckpoints: [{ id: 'session-sub-miss', seq: 2, error: 'ignored' }],
+      startedAt: '2026-12-23T02:00:00.000Z',
+      finishedAt: '2026-12-23T02:00:10.000Z'
+    }
+    const rec2 = {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/replay',
+      action: 'record',
+      project: 'synth-speed',
+      task: 'speed-01',
+      id: 'session-root-1',
+      store: customStore,
+      root: join(base, 'repo'),
+      status: 'completed',
+      reason: 'completed',
+      finalText: 'first-output',
+      checkpoints: [{ seq: 1, type: 'step/start', turn: 1, step: 1 }, { seq: 4, type: 'step/end', turn: 1, step: 1 }],
+      missingCheckpoints: [],
+      startedAt: '2026-12-23T01:00:00.000Z',
+      finishedAt: '2026-12-23T01:00:05.000Z'
+    }
+
+    const file1 = writeProjectRecord('synth-speed', rec1, projectsDir)
+    const file2 = writeProjectRecord('synth-speed', rec2, projectsDir)
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(file1).mode & 0o777, 0o600)
+    }
+
+    // Add hidden tmp file (must be ignored) + 3 corrupt files with bounded reasons + invalid project dir name (skipped)
+    const recordsDir = join(projectsDir, 'synth-speed', 'records')
+    writeFileSync(join(recordsDir, '.in-flight.tmp'), 'partial', 'utf8')
+    writeFileSync(join(recordsDir, 'bad-json.json'), '<script>secret</script>', 'utf8')
+    writeFileSync(join(recordsDir, 'bad-rec.json'), JSON.stringify({ schemaVersion: 1, action: 'inspect', id: 'x' }), 'utf8')
+    writeFileSync(join(recordsDir, 'wrong-name.json'), JSON.stringify({ ...rec2, id: 'session-other' }), 'utf8')
+    mkdirSync(join(projectsDir, 'InvalidUpperDir'), { recursive: true })
+
+    // Unscoped list skips invalid dir names and reports valid recordingCount + corruptCount consistently
+    const projectsRes = listProjects(projectsDir)
+    assert.equal(projectsRes.projects.length, 1)
+    assert.equal(projectsRes.projects[0].name, 'synth-speed')
+    assert.equal(projectsRes.projects[0].recordingCount, 2)
+    assert.equal(projectsRes.projects[0].corruptCount, 3)
+    assert.equal(projectsRes.projects[0].latestRecordedAt, '2026-12-23T02:00:10.000Z')
+
+    // Scoped list sorts by startedAt ascending, excludes finalText, reports bounded corruptFiles
+    const listed = invoke({ action: 'list', project: 'synth-speed' })
+    assert.equal(listed.count, 2)
+    assert.deepEqual(listed.recordings.map(r => r.id), ['session-root-1', 'session-root-2'])
+    assert.equal(listed.recordings[0].task, 'speed-01')
+    assert.equal(listed.recordings[0].recordFile, file2)
+    assert.equal('finalText' in listed.recordings[0], false)
+    assert.equal(listed.recordings[1].subagentCheckpointCount, 1)
+    assert.deepEqual(listed.corruptFiles, [
+      { file: 'bad-json.json', reason: 'invalid_json' },
+      { file: 'bad-rec.json', reason: 'invalid_record' },
+      { file: 'wrong-name.json', reason: 'id_mismatch' }
+    ])
+    assert.equal(JSON.stringify(listed.corruptFiles).includes('<script>'), false)
+
+    // Task filter
+    const filtered = invoke({ action: 'list', project: 'synth-speed', task: 'speed-02' })
+    assert.equal(filtered.count, 1)
+    assert.equal(filtered.recordings[0].id, 'session-root-2')
+
+    // Root and subagent membership lookups
+    assert.equal(findProjectSession('synth-speed', 'session-root-2', projectsDir)?.role, 'root')
+    assert.equal(findProjectSession('synth-speed', 'session-sub-2', projectsDir)?.role, 'subagent')
+    assert.equal(findProjectSession('synth-speed', 'session-sub-2', projectsDir)?.record.store, customStore)
+    assert.equal(findProjectSession('synth-speed', 'session-sub-miss', projectsDir)?.role, 'subagent')
+    assert.equal(findProjectSession('synth-speed', 'session-unknown', projectsDir), null)
+
+    const { records } = readProjectRecords('synth-speed', projectsDir)
+    assert.equal(records.length, 2)
+  } finally {
+    if (prevProjectsDir === undefined) delete process.env.DSH_REPLAY_PROJECTS_DIR
+    else process.env.DSH_REPLAY_PROJECTS_DIR = prevProjectsDir
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('compare enforces verified project membership, resolves subagent store, uses project branches out, and adds missing-snapshot hint', async () => {
+  const { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join, sep } = await import('node:path')
+  const { writeProjectRecord } = await import('./projects.mjs')
+  const { invoke } = await import('./cli.mjs')
+
+  const base = mkdtempSync(join(tmpdir(), 'replay-project-compare-'))
+  const prevProjectsDir = process.env.DSH_REPLAY_PROJECTS_DIR
+  const prevEnvStore = process.env.DSH_REPLAY_STORE
+  try {
+    const projectsDir = join(base, 'projects')
+    process.env.DSH_REPLAY_PROJECTS_DIR = projectsDir
+    delete process.env.DSH_REPLAY_STORE
+
+    const customStore = join(base, 'custom-store')
+    writeProjectRecord('proj-a', {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/replay',
+      action: 'record',
+      project: 'proj-a',
+      id: 'session-root-a',
+      store: customStore,
+      root: join(base, 'repo'),
+      status: 'completed',
+      reason: 'completed',
+      finalText: 'ok',
+      checkpoints: [{ seq: 1, type: 'step/start', turn: 1, step: 1 }],
+      subagentCheckpoints: [{ id: 'session-sub-a', parentSession: 'session-root-a', depth: 1, seq: 1 }],
+      missingCheckpoints: [],
+      startedAt: '2026-12-23T01:00:00.000Z',
+      finishedAt: '2026-12-23T01:00:02.000Z'
+    }, projectsDir)
+
+    // Non-member fails closed
+    assert.throws(
+      () => invoke({ action: 'compare', id: 'session-other', project: 'proj-a', at: 1, inject: 'x' }),
+      /Session session-other is not recorded in project proj-a/
+    )
+
+    // Subagent member resolves recorded customStore and puts default out under <projectDir>/branches/
+    const seen = []
+    const stubBranch = args => {
+      seen.push(args)
+      mkdirSync(args.explicitOut, { recursive: true })
+      return {
+        id: `child-${seen.length}`,
+        parent: args.id,
+        at: args.at,
+        boundary: 'step/start',
+        turn: 1,
+        step: 1,
+        cwd: args.explicitOut,
+        store: args.store,
+        status: 'completed',
+        steps: 1,
+        modelCalls: 1,
+        toolCalls: 0,
+        toolErrors: 0,
+        durationMs: 10,
+        usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 },
+        finalText: 'ok',
+        timing: { forkMs: 1, runMs: 9, totalMs: 10 }
+      }
+    }
+    const stubDiffs = arms => arms.map(a => ({
+      ...a,
+      workspaceDiff: { tree: 't1', hasChanges: false, changedFiles: [], addedFiles: [], deletedFiles: [], stat: '', patch: '', patchTruncated: false }
+    }))
+    const stubCmp = arms => ({ baseline: arms[0].name, deltas: [] })
+
+    const cmp = invoke(
+      { action: 'compare', id: 'session-sub-a', project: 'proj-a', at: 1, inject: 'be brief' },
+      { executeBranch: stubBranch, attachDiffs: stubDiffs, buildCmp: stubCmp, validatePatch: null }
+    )
+    assert.equal(cmp.project, 'proj-a')
+    assert.equal(cmp.store, customStore)
+    assert.ok(cmp.out.startsWith(join(projectsDir, 'proj-a', 'branches') + sep))
+    assert.equal(existsSync(cmp.out), true)
+    assert.equal(seen[0].store, customStore)
+    assert.equal(cmp.arms[0].project, 'proj-a')
+    assert.equal(cmp.arms[1].project, 'proj-a')
+
+    // Missing snapshot without --project or --store adds helpful hint
+    assert.throws(
+      () => invoke(
+        { action: 'compare', id: 'session-unscoped', at: 1, inject: 'x' },
+        { executeBranch: () => { throw new Error('No Git snapshot for this event') }, attachDiffs: stubDiffs, buildCmp: stubCmp, validatePatch: null }
+      ),
+      /recorded under a project, pass --project <name> or --store <dir>/
+    )
+
+    // outside(root, canonicalPath(projectDir)) rejects nested and symlinked non-existent DSH_REPLAY_PROJECTS_DIR before spawning dsh
+    const repo = join(base, 'git-repo')
+    mkdirSync(repo, { recursive: true })
+    const gitInit = spawnSync('git', ['init', '--quiet'], { cwd: repo, encoding: 'utf8' })
+    assert.equal(gitInit.status, 0)
+    writeFileSync(join(repo, 'a.txt'), 'hi\n', 'utf8')
+    const prevCwd = process.cwd()
+    try {
+      process.chdir(repo)
+      process.env.DSH_REPLAY_PROJECTS_DIR = join(repo, 'nested-projects')
+      assert.throws(
+        () => invoke({ action: 'record', prompt: 'hello', project: 'proj-a' }),
+        /outside the source worktree/
+      )
+      const repoLink = join(base, 'repo-symlink')
+      let linkCreated = false
+      try {
+        symlinkSync(repo, repoLink, process.platform === 'win32' ? 'junction' : 'dir')
+        linkCreated = true
+      } catch {
+        // Skip symlink check if platform denies symlink creation.
+      }
+      if (linkCreated) {
+        process.env.DSH_REPLAY_PROJECTS_DIR = join(repoLink, 'not-yet-created-projects')
+        assert.throws(
+          () => invoke({ action: 'record', prompt: 'hello', project: 'proj-a' }),
+          /outside the source worktree/
+        )
+      }
+    } finally {
+      process.chdir(prevCwd)
+    }
+  } finally {
+    if (prevProjectsDir === undefined) delete process.env.DSH_REPLAY_PROJECTS_DIR
+    else process.env.DSH_REPLAY_PROJECTS_DIR = prevProjectsDir
+    if (prevEnvStore === undefined) delete process.env.DSH_REPLAY_STORE
+    else process.env.DSH_REPLAY_STORE = prevEnvStore
+    rmSync(base, { recursive: true, force: true })
+  }
+})
