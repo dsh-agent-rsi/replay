@@ -30,7 +30,7 @@
 
 ## 安装
 
-支持 Linux、macOS 和 Windows，只需 DeepSeek Harness（`dsh` 0.3.0-rc.4）、Git 和 Node.js 22+，不再依赖 PowerShell。
+支持 Linux、macOS 和 Windows，只需 DeepSeek Harness（`dsh` 0.3.0-rc.5）、Git 和 Node.js 22+，不再依赖 PowerShell。
 
 ### 推荐：独立安装 CLI
 

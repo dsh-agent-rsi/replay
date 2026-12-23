@@ -30,7 +30,7 @@ Inspect a DeepSeek Harness session by turn or event. Record Git checkpoints, the
 
 ## Install
 
-Works on Linux, macOS and Windows with DeepSeek Harness (`dsh` 0.3.0-rc.4), Git and Node.js 22+ — no PowerShell required.
+Works on Linux, macOS and Windows with DeepSeek Harness (`dsh` 0.3.0-rc.5), Git and Node.js 22+ — no PowerShell required.
 
 ### Recommended: standalone CLI
 

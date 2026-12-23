@@ -34,21 +34,21 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.dsh-ci-tools
-          key: dsh-tools-${{ runner.os }}-node22-0.3.0-rc.4-v1
+          key: dsh-tools-${{ runner.os }}-node22-0.3.0-rc.5-v1
 
       - name: Install pnpm and DeepSeek Harness
         if: steps.dsh-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           mkdir -p ~/.dsh-ci-tools
-          npm install --prefix ~/.dsh-ci-tools --no-audit --no-fund pnpm @deepseek-ai/dsh@0.3.0-rc.4
+          npm install --prefix ~/.dsh-ci-tools --no-audit --no-fund pnpm @deepseek-ai/dsh@0.3.0-rc.5
 
       - name: Save DeepSeek Harness toolchain cache
         if: steps.dsh-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ~/.dsh-ci-tools
-          key: dsh-tools-${{ runner.os }}-node22-0.3.0-rc.4-v1
+          key: dsh-tools-${{ runner.os }}-node22-0.3.0-rc.5-v1
 
       - name: Add toolchain to PATH
         shell: bash
