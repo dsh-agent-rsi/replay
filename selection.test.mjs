@@ -1792,3 +1792,144 @@ test('compare enforces verified project membership, resolves subagent store, use
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('record accepts model overrides, builds agent-default-model patch, parses per-session record_summary, and emits telemetry in recorder plugin', async () => {
+  const { parseArgs, validateInput, buildPatch, parseRecordStderr } = await import('./cli.mjs')
+  const { apply } = await import('./plugin.mjs')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  // 1. CLI validation accepts provider, model, reasoningEffort on record
+  const rec = validateInput(parseArgs([
+    'record', 'Solve task',
+    '--provider', 'deepseek',
+    '--model', 'deepseek-v4-pro',
+    '--reasoning-effort', 'high'
+  ]))
+  assert.equal(rec.action, 'record')
+  assert.equal(rec.options.provider, 'deepseek')
+  assert.equal(rec.options.model, 'deepseek-v4-pro')
+  assert.equal(rec.options.reasoningEffort, 'high')
+
+  // 2. buildPatch merges account + modelOverride cleanly
+  const accOnly = buildPatch('record', { action: 'recorder', root: '/r', store: '/s' }, true, null)
+  assert.deepEqual(accOnly.find(p => p.id === 'agent-default-model')?.config, {
+    provider: 'deepseek-account',
+    model: 'deepseek-flash'
+  })
+  const modelOnly = buildPatch('record', { action: 'recorder', root: '/r', store: '/s' }, false, {
+    provider: 'custom',
+    model: 'my-model',
+    reasoningEffort: 'low'
+  })
+  assert.equal(modelOnly.some(p => p.id === 'deepseek-account'), false)
+  assert.deepEqual(modelOnly.find(p => p.id === 'agent-default-model')?.config, {
+    provider: 'custom',
+    model: 'my-model',
+    reasoningEffort: 'low'
+  })
+  const combined = buildPatch('record', { action: 'recorder', root: '/r', store: '/s' }, true, {
+    model: 'deepseek-v4-pro',
+    reasoningEffort: 'medium'
+  })
+  assert.deepEqual(combined.find(p => p.id === 'agent-default-model')?.config, {
+    provider: 'deepseek-account',
+    model: 'deepseek-v4-pro',
+    reasoningEffort: 'medium'
+  })
+
+  // 3. parseRecordStderr filters by sessionId, picks last matching summary, and returns null when missing
+  const stderrLines = [
+    JSON.stringify({ replay: 'captured', id: 's-target', seq: 1, type: 'step/start', turn: 1, step: 1 }),
+    JSON.stringify({
+      replay: 'record_summary',
+      id: 's-target',
+      steps: 1,
+      modelCalls: 1,
+      attemptsWithoutMessage: 0,
+      toolCalls: 1,
+      toolErrors: 0,
+      usage: { inputTokens: 10, cacheReadTokens: 2, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 1 },
+      model: { provider: 'replay-offline', model: 'fixture' }
+    }),
+    JSON.stringify({
+      replay: 'record_summary',
+      id: 's-other',
+      steps: 9,
+      modelCalls: 9,
+      attemptsWithoutMessage: 0,
+      toolCalls: 9,
+      toolErrors: 9,
+      usage: { inputTokens: 999, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 999, reasoningTokens: 0 },
+      model: { provider: 'other', model: 'other' }
+    }),
+    JSON.stringify({
+      replay: 'record_summary',
+      id: 's-target',
+      steps: 2,
+      modelCalls: 2,
+      attemptsWithoutMessage: 0,
+      toolCalls: 1,
+      toolErrors: 0,
+      usage: { inputTokens: 25, cacheReadTokens: 4, cacheWriteTokens: 0, outputTokens: 12, reasoningTokens: 3 },
+      model: { provider: 'replay-offline', model: 'fixture-v2' }
+    }),
+    'not-json-diagnostic-line'
+  ].join('\n')
+
+  const parsed = parseRecordStderr(stderrLines, 's-target')
+  assert.equal(parsed.checkpoints.length, 1)
+  assert.equal(parsed.summary.steps, 2)
+  assert.equal(parsed.summary.modelCalls, 2)
+  assert.equal(parsed.summary.usage.inputTokens, 25)
+  assert.equal(parsed.summary.usage.outputTokens, 12)
+  assert.equal(parsed.summary.usage.reasoningTokens, 3)
+  assert.deepEqual(parsed.summary.model, { provider: 'replay-offline', model: 'fixture-v2' })
+
+  const missingSummary = parseRecordStderr(
+    JSON.stringify({ replay: 'captured', id: 's-target', seq: 1, type: 'step/start', turn: 1, step: 1 }),
+    's-target'
+  )
+  assert.equal(missingSummary.summary, null)
+
+  // 4. plugin recorder mode emits record_summary JSON lines on stderr
+  const base = mkdtempSync(join(tmpdir(), 'dsh-replay-rec-sum-'))
+  const logged = []
+  const origErr = console.error
+  console.error = (...args) => logged.push(args.join(' '))
+  try {
+    let handler = null
+    const ctx = {
+      on(ev, fn) { if (ev === 'session/event') handler = fn },
+      get(name) {
+        if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }) }
+        return null
+      }
+    }
+    apply(ctx, { action: 'recorder', root: base, store: join(base, 'store') })
+    assert.ok(handler, 'Expected session/event listener')
+
+    const session = { id: 'sess-live', header: { cwd: base } }
+    handler(session, { seq: 0, type: 'turn/start', data: { turn: 1 } })
+    handler(session, { seq: 1, type: 'step/start', data: { turn: 1, step: 1 } })
+    handler(session, { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 0, outputTokens: 30, reasoningTokens: 5 } } })
+    handler(session, { seq: 3, type: 'step/end', data: { turn: 1, step: 1 } })
+    handler(session, { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+    const summaries = logged
+      .map(line => { try { return JSON.parse(line) } catch { return null } })
+      .filter(obj => obj?.replay === 'record_summary')
+    assert.ok(summaries.length >= 2)
+    const last = summaries.at(-1)
+    assert.equal(last.id, 'sess-live')
+    assert.equal(last.steps, 1)
+    assert.equal(last.modelCalls, 1)
+    assert.deepEqual(last.usage, { inputTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 0, outputTokens: 30, reasoningTokens: 5 })
+    assert.deepEqual(last.model, { provider: 'deepseek-account', model: 'deepseek-flash' })
+  } finally {
+    console.error = origErr
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+

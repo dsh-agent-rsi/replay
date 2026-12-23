@@ -22,7 +22,9 @@
 
 # DSH Replay
 
-Inspect a DeepSeek Harness session by turn or event. Record Git checkpoints, then run a bounded branch in a new working directory. The original session, source files and staging area stay in place.
+The **controlled experimentation and counterfactual branching tool** of [DSH Agent RSI](https://github.com/dsh-agent-rsi) — an AI-first, agent-native experimental infrastructure for recursive self-improvement ([Design Philosophy](https://dsh-agent-rsi.github.io/introduction/design-philosophy.html)).
+
+Inspect a DeepSeek Harness session by turn or event, record Git checkpoints, and fork bounded branches in a new working directory to study how local interventions affect final outcomes. The original session, source files, and staging area stay in place.
 
 **Example.** A task reads a file, then answers. Replaying the whole turn lets the model read the file again. Branching just after the first step lets it answer using the recorded tool result. Use the second option to test what happens after a particular observation.
 
@@ -71,7 +73,7 @@ dsh-replay list
 dsh-replay list --project bench-a --task readme-heading
 ```
 
-The command runs `dsh headless`, captures checkpoints at the first `step/start` of each turn and every `step/end`, and outputs a single JSON object containing the session `id`, `store`, `finalText`, and captured `checkpoints` list (plus `project`, `task`, and `recordFile` when `--project` is used). A failed capture is reported in `missingCheckpoints` and lets the task continue.
+The command runs `dsh headless`, captures checkpoints at the first `step/start` of each turn and every `step/end`, and outputs a single JSON object containing the session `id`, `store`, `finalText`, captured `checkpoints` list, and recording telemetry (`steps`, `modelCalls`, `attemptsWithoutMessage`, `toolCalls`, `toolErrors`, `usage`, and observed `model`; plus `project`, `task`, and `recordFile` when `--project` is used). Optional `--provider`, `--model`, and `--reasoning-effort` overrides align recording with branch evaluation. A failed capture is reported in `missingCheckpoints` and lets the task continue.
 
 **Using a saved DeepSeek account?** Pass `--account` to `record` and `run`. This enables DSH's saved account services for that invocation and selects `deepseek-flash` without writing any token to disk:
 

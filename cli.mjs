@@ -21,6 +21,7 @@ import {
   writeProjectRecord
 } from './projects.mjs'
 import { defaultStore, gitRoot, NOT_RESTORED, outside, realpath, samePath } from './snapshots.mjs'
+import { nullUsage } from './tree.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 const pluginPath = fileURLToPath(new URL('./plugin.mjs', import.meta.url)).replaceAll('\\', '/')
@@ -29,7 +30,7 @@ const MAX_REPEATS = 20
 const MAX_EXPANDED_ARMS = 50
 const variantFields = ['inject', 'prompt', 'system', 'provider', 'model', 'reasoningEffort', 'patch']
 const actions = {
-  record: ['prompt', 'store', 'account', 'permissionMode', 'approvalPolicy', 'project', 'task'],
+  record: ['prompt', 'store', 'account', 'permissionMode', 'approvalPolicy', 'project', 'task', 'provider', 'model', 'reasoningEffort'],
   recorder: ['store', 'out', 'account'],
   list: ['project', 'task'],
   inspect: ['id', 'at', 'event', 'store', 'text', 'tree', 'project'],
@@ -45,7 +46,7 @@ const freeTextFields = new Set(['prompt', 'inject', 'system'])
 const armAllowedFields = new Set(['name', 'maxSteps', 'maxTreeSteps', 'account', 'out', ...variantFields])
 
 const help = `dsh-replay (dsh-rsi-replay) ${pkg.version}
-  record (<PROMPT> | --prompt TEXT) [--project NAME] [--task ID] [--store DIR] [--account] [--permission-mode MODE] [--approval-policy ask|never]
+  record (<PROMPT> | --prompt TEXT) [--project NAME] [--task ID] [--store DIR] [--account] [--permission-mode MODE] [--approval-policy ask|never] [--provider P] [--model M] [--reasoning-effort E]
   recorder --out PATCH.yml [--store DIR] [--account]
   list [--project NAME [--task ID]]
   inspect --id ID [--project NAME] [--event N] [--store DIR] [--text] [--tree]
@@ -267,12 +268,23 @@ export function validateInput(input) {
   return { action, options: clean }
 }
 
-function buildPatch(action, entryConfig, account = false) {
+export function buildPatch(action, entryConfig, account = false, modelOverride = null) {
   const patch = []
   if (account) {
     for (const id of ['credentials', 'authorization', 'deepseek-account'])
       patch.push({ id, disabled: false })
-    patch.push({ id: 'agent-default-model', config: { provider: 'deepseek-account', model: 'deepseek-flash' } })
+  }
+  const hasModelOverride = Boolean(
+    modelOverride && (modelOverride.provider || modelOverride.model || modelOverride.reasoningEffort)
+  )
+  if (account || hasModelOverride) {
+    const cfg = {
+      ...(account && { provider: 'deepseek-account', model: 'deepseek-flash' }),
+      ...(modelOverride?.provider && { provider: modelOverride.provider }),
+      ...(modelOverride?.model && { model: modelOverride.model }),
+      ...(modelOverride?.reasoningEffort && { reasoningEffort: modelOverride.reasoningEffort })
+    }
+    patch.push({ id: 'agent-default-model', config: cfg })
   }
   if (action !== 'recorder' && action !== 'record')
     patch.push({ id: 'headless-runner', disabled: true })
@@ -512,6 +524,41 @@ function runList(options) {
   }
 }
 
+export function parseRecordStderr(stderr, sessionId = null) {
+  const checkpoints = []
+  const subagentCheckpoints = []
+  const missingCheckpoints = []
+  let summary = null
+  for (const line of (stderr || '').split(/\r?\n/)) {
+    let parsed
+    try { parsed = JSON.parse(line) } catch { continue }
+    if (parsed?.replay === 'captured') {
+      const { replay: _, id: _id, ...point } = parsed
+      checkpoints.push(point)
+    } else if (parsed?.replay === 'subagent_captured') {
+      const { replay: _, ...point } = parsed
+      subagentCheckpoints.push(point)
+    } else if (parsed?.replay === 'missing') {
+      missingCheckpoints.push({ seq: parsed.seq, error: parsed.error })
+    } else if (parsed?.replay === 'subagent_missing') {
+      missingCheckpoints.push({ id: parsed.id, seq: parsed.seq, error: parsed.error })
+    } else if (parsed?.replay === 'record_summary') {
+      if (sessionId === null || parsed.id === sessionId) {
+        summary = {
+          steps: Number.isFinite(parsed.steps) ? parsed.steps : null,
+          modelCalls: Number.isFinite(parsed.modelCalls) ? parsed.modelCalls : null,
+          attemptsWithoutMessage: Number.isFinite(parsed.attemptsWithoutMessage) ? parsed.attemptsWithoutMessage : null,
+          toolCalls: Number.isFinite(parsed.toolCalls) ? parsed.toolCalls : null,
+          toolErrors: Number.isFinite(parsed.toolErrors) ? parsed.toolErrors : null,
+          usage: parsed.usage && typeof parsed.usage === 'object' ? parsed.usage : nullUsage(),
+          model: parsed.model && typeof parsed.model === 'object' ? parsed.model : null
+        }
+      }
+    }
+  }
+  return { checkpoints, subagentCheckpoints, missingCheckpoints, summary }
+}
+
 function runRecord(options) {
   const started = Date.now()
   const root = resolveRepoRoot()
@@ -526,7 +573,14 @@ function runRecord(options) {
     store = options.store ? resolve(options.store) : (resolveEnvStore() || defaultStore(root))
   }
   outside(root, canonicalPath(store))
-  const patch = buildPatch('record', { action: 'recorder', root, store }, Boolean(options.account))
+  const modelOverride = (options.provider || options.model || options.reasoningEffort)
+    ? {
+        ...(options.provider && { provider: options.provider }),
+        ...(options.model && { model: options.model }),
+        ...(options.reasoningEffort && { reasoningEffort: options.reasoningEffort })
+      }
+    : null
+  const patch = buildPatch('record', { action: 'recorder', root, store }, Boolean(options.account), modelOverride)
   return withTempPatch(patch, tmp => {
     const args = ['headless', '--patch', tmp, '--json']
     if (options.permissionMode) args.push('--permission-mode', options.permissionMode)
@@ -534,25 +588,6 @@ function runRecord(options) {
     args.push('-')
     const child = spawnDsh(args, { cwd: root, input: options.prompt })
     if (child.stderr) process.stderr.write(child.stderr)
-
-    const checkpoints = []
-    const subagentCheckpoints = []
-    const missingCheckpoints = []
-    for (const line of (child.stderr || '').split(/\r?\n/)) {
-      let parsed
-      try { parsed = JSON.parse(line) } catch { continue }
-      if (parsed?.replay === 'captured') {
-        const { replay: _, id: _id, ...point } = parsed
-        checkpoints.push(point)
-      } else if (parsed?.replay === 'subagent_captured') {
-        const { replay: _, ...point } = parsed
-        subagentCheckpoints.push(point)
-      } else if (parsed?.replay === 'missing') {
-        missingCheckpoints.push({ seq: parsed.seq, error: parsed.error })
-      } else if (parsed?.replay === 'subagent_missing') {
-        missingCheckpoints.push({ id: parsed.id, seq: parsed.seq, error: parsed.error })
-      }
-    }
 
     let sessionId = null
     let finalText = ''
@@ -583,6 +618,7 @@ function runRecord(options) {
     }
     if (!sessionId) throw new Error('DSH did not report a session ID')
 
+    const { checkpoints, subagentCheckpoints, missingCheckpoints, summary } = parseRecordStderr(child.stderr, sessionId)
     const finished = Date.now()
     const payload = {
       schemaVersion: 1,
@@ -597,6 +633,13 @@ function runRecord(options) {
       status: reason === 'completed' ? 'completed' : 'incomplete',
       reason,
       finalText,
+      steps: summary ? summary.steps : null,
+      modelCalls: summary ? summary.modelCalls : null,
+      attemptsWithoutMessage: summary ? summary.attemptsWithoutMessage : null,
+      toolCalls: summary ? summary.toolCalls : null,
+      toolErrors: summary ? summary.toolErrors : null,
+      usage: summary?.usage ?? nullUsage(),
+      ...(summary?.model && { model: summary.model }),
       checkpoints,
       ...(subagentCheckpoints.length && { subagentCheckpoints }),
       missingCheckpoints,

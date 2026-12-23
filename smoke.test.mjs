@@ -147,8 +147,18 @@ test('pure-Node CLI supports zero-config record, inspect, fork, run and explicit
     assert.ok(recorded.id.startsWith('session-'))
     assert.ok(recorded.store.startsWith(join(sb.home, 'replay-stores')))
     assert.equal(recorded.missingCheckpoints.length, 0)
+    assert.ok(recorded.steps >= 1)
+    assert.ok(recorded.modelCalls >= 1)
+    assert.equal(typeof recorded.usage?.inputTokens, 'number')
+    assert.equal(typeof recorded.usage?.outputTokens, 'number')
+    assert.ok(recorded.model?.model)
     const step1End = recorded.checkpoints.find(c => c.type === 'step/end' && c.step === 1)
     assert.ok(step1End, 'Expected step/end checkpoint for step 1')
+
+    const recordedV2 = runCliJson(['record', 'Check the first version', '--model', 'fixture-v2'], { cwd: sb.source, env })
+    assert.equal(recordedV2.status, 'completed')
+    assert.match(recordedV2.finalText, /\(model:fixture-v2\)/)
+    assert.equal(recordedV2.model?.model, 'fixture-v2')
 
     // Mutate workspace (including deleting untracked private.tmp) and run from OUTSIDE the source repo
     writeFileSync(join(sb.source, 'example.txt'), 'second\n')

@@ -12,7 +12,7 @@ printf '{"action":"replay","id":"%s","event":0,"count":3}\n' "$ID" | node cli.mj
 
 | action | 必填字段 | 可选字段 |
 | --- | --- | --- |
-| record | prompt | project, task（须配合 `project`）, store, account, permissionMode, approvalPolicy |
+| record | prompt | project, task（须配合 `project`）, store, account, permissionMode, approvalPolicy, provider, model, reasoningEffort |
 | recorder | out | store, account |
 | list | *(无)* | project, task（须配合 `project`） |
 | inspect | id | project, event, store, text, tree |
@@ -38,7 +38,7 @@ printf '{"action":"replay","id":"%s","event":0,"count":3}\n' "$ID" | node cli.mj
 {"schemaVersion":1,"producer":"dsh-agent-rsi/replay","action":"replay","id":"session-example","count":8,"at":3,"mode":"history","modelCalls":0,"from":3,"unit":"event","returned":1,"requested":1,"partial":false,"eventsRead":1,"events":[{"seq":3,"type":"step/end","turn":1,"step":1}]}
 ```
 
-- `record` 返回 `id`、`store`、`root`、`status`、`reason`、`finalText`、`checkpoints`、可选 `subagentCheckpoints`（仅在子代理 `step/start, step 1` 捕获的 `{ id, parentSession, depth, seq, type, turn, step, commit, tree, untracked, ignored, scope }`）、`missingCheckpoints`（子代理捕获失败时条目包含可选 `id`）、可选 `project`、可选 `task`、可选 `recordFile`（写入项目索引时附带）、`engineVersion`、`startedAt`、`finishedAt` 及 `timing`（`{ totalMs }`）。
+- `record` 返回 `id`、`store`、`root`、`status`、`reason`、`finalText`、`steps`、`modelCalls`、`attemptsWithoutMessage`、`toolCalls`、`toolErrors`、`usage`（未观测到 `record_summary` 遥测时各字段为 `null`）、可选 `model`、`checkpoints`、可选 `subagentCheckpoints`（仅在子代理 `step/start, step 1` 捕获的 `{ id, parentSession, depth, seq, type, turn, step, commit, tree, untracked, ignored, scope }`）、`missingCheckpoints`（子代理捕获失败时条目包含可选 `id`）、可选 `project`、可选 `task`、可选 `recordFile`（写入项目索引时附带）、`engineVersion`、`startedAt`、`finishedAt` 及 `timing`（`{ totalMs }`）。
 - `recorder` 返回 `patch`、`store` 和 `root`，仅生成配置文件。
 - `list`（只读）：未指定 `project` 时返回 `projectsDir` 与 `projects`（`[{ name, dir, recordingCount, corruptCount, latestRecordedAt }]`；`projectsDir` 不存在时返回 `[]`）。指定 `project` 时若项目目录不存在则报错，否则返回 `projectsDir`、`project`、`projectDir`、`count`、`corruptFiles`（`[{ file, reason: "invalid_json" | "invalid_record" | "id_mismatch" }]`）以及按 `(startedAt, id)` 排序且不含 `finalText` 的 `recordings` 摘要列表（含 `id`、可选 `task`、`store`、`root`、`status`、`reason`、检查点计数、时间戳与 `recordFile`）。
 - `inspect` 和 `replay` 返回 `events`、已持久化事件总数 `count` 以及最后包含的序号 `at`（解析到快照目录时附加 `store`）。当传入 `tree: true` 或会话自身（不含 fork 继承前缀）包含 `subagent/catalog` 事件时，`inspect` 会额外按请求区间离线读取子会话（同步跳过根与子代理的 fork 继承前缀）并返回 `subagents` 与 `graph`（`{ rootId, nodes, edges }`）；无本地投影日志的外部子代理标记 `hasLog: false` 且计数器为 `null`。`replay` 额外返回按事件或已完成轮次计数的 `returned`、实际读取事件数 `eventsRead` 以及数据不足时的 `partial`。`hasSnapshot` 仅检查元数据是否存在，恢复时还会校验 Git ref。

@@ -22,7 +22,9 @@
 
 # DSH Replay
 
-通过 Turn 或 Event 查看 DeepSeek Harness 的历史轨迹。录制时，插件将 DSH 事件与 Git 快照关联起来。重跑时，插件在新目录中创建独立分支，保留原会话、源文件和暂存区。
+[DSH Agent RSI](https://github.com/dsh-agent-rsi)（AI-first、Agent-native 递归自我改进实验基础设施）的**受控实验与反事实分支工具**（详见[设计理念](https://dsh-agent-rsi.github.io/zh-CN/introduction/design-philosophy.html)）。
+
+通过 Turn 或 Event 查看 DeepSeek Harness 的历史轨迹。录制时，插件将 DSH 事件与 Git 快照关联起来（并输出 `steps`、`modelCalls`、`attemptsWithoutMessage`、`toolCalls`、`toolErrors`、`usage` 与观测到的 `model` 遥测，支持可选 `--provider` / `--model` / `--reasoning-effort` 对齐）。重跑时，插件在新目录中创建独立分支，保留原会话、源文件和暂存区。
 
 例如，某次任务第一步读取文件，第二步生成答案。按 Turn 重跑可以观察模型会不会再次读取同一个文件。选择第一步结束处的 Event，则可以让模型直接使用已记录的工具结果，观察它会如何回答。
 

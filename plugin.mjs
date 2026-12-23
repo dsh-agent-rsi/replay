@@ -4,7 +4,7 @@ import { isAbsolute } from 'node:path'
 import { capture, defaultOut, defaultStore, hasSnapshot, NOT_RESTORED, restore, samePath } from './snapshots.mjs'
 import { select, plan } from './selection.mjs'
 import { drive } from './runner.mjs'
-import { collectOfflineTree } from './tree.mjs'
+import { collectOfflineTree, summarizeEvents } from './tree.mjs'
 
 export const name = 'dsh-rsi-replay'
 export const inject = ['sessions', 'sessionData', 'sessionPersistence']
@@ -103,9 +103,61 @@ export function apply(ctx, cfg) {
     cfg = { action: 'recorder', root: process.cwd(), store }
   }
   if (cfg.action === 'recorder') {
+    const recordedEventsBySession = new Map()
+    const recordedModelBySession = new Map()
+    const SUMMARY_EVENTS = new Set(['assistant/message', 'assistant/attempt', 'step/end', 'turn/end'])
     ctx.on('session/event', (session, event) => {
       if (!session.header.cwd || !samePath(session.header.cwd, cfg.root)) return
       const isSubagent = session.header.origin === 'subagent' || (session.header.delegationDepth ?? 0) > 0
+      if (!isSubagent) {
+        let list = recordedEventsBySession.get(session.id)
+        if (!list) {
+          list = []
+          recordedEventsBySession.set(session.id, list)
+        }
+        list.push(event)
+
+        const evModel = event?.type === 'model/select'
+          ? (event.data?.selection ?? event.data ?? null)
+          : (event?.data?.model || event?.data?.provider ? event.data : null)
+        if (evModel && (evModel.model || evModel.provider)) {
+          recordedModelBySession.set(session.id, {
+            ...(evModel.provider && { provider: evModel.provider }),
+            ...(evModel.model && { model: evModel.model }),
+            ...(evModel.reasoningEffort !== undefined && { reasoningEffort: evModel.reasoningEffort })
+          })
+        }
+
+        if (SUMMARY_EVENTS.has(event.type)) {
+          const summary = summarizeEvents(list, { zeroIfEmpty: false })
+          let observedModel = recordedModelBySession.get(session.id) ?? null
+          if (!observedModel) {
+            try {
+              const sel = ctx.get?.('agentDefaultModel')?.currentSelection?.()
+              if (sel && (sel.model || sel.provider)) {
+                observedModel = {
+                  ...(sel.provider && { provider: sel.provider }),
+                  ...(sel.model && { model: sel.model }),
+                  ...(sel.reasoningEffort !== undefined && { reasoningEffort: sel.reasoningEffort })
+                }
+              }
+            } catch {
+              observedModel = null
+            }
+          }
+          console.error(JSON.stringify({
+            replay: 'record_summary',
+            id: session.id,
+            steps: summary.steps,
+            modelCalls: summary.modelCalls,
+            attemptsWithoutMessage: summary.attemptsWithoutMessage,
+            toolCalls: summary.toolCalls,
+            toolErrors: summary.toolErrors,
+            usage: summary.usage,
+            model: observedModel
+          }))
+        }
+      }
       const isTurnStart = event.type === 'step/start' && event.data.step === 1
       if (isSubagent ? !isTurnStart : !(event.type === 'step/end' || isTurnStart)) return
       try {
