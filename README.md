@@ -91,9 +91,11 @@ dsh-replay replay --id "$ID" --event 0 --count 5
 dsh-replay inspect --id "$ID"
 # Add --project <name> when the session was recorded inside a project:
 dsh-replay inspect --id "$ID" --project bench-a --tree
+# Graded diagnostic projection, redaction, blobs & slicing (v0.4.0+):
+dsh-replay inspect --id "$ID" --detail diagnostic --failed-only --blob-dir ./blobs
 ```
 
-Turns start at 1 and events at 0. History includes the starting item. `--text` can expose sensitive message and tool output. When `--store` is omitted, `inspect` and `replay` automatically check the session's default store (or project store when `--project` is set); older sessions without a store can still be inspected.
+Turns start at 1 and events at 0. History includes the starting item. `--text` can expose sensitive message and tool output; `--detail diagnostic|detailed` redacts detected secrets and still strips hidden reasoning/thinking streams. When `--store` is omitted, `inspect` and `replay` automatically check the session's default store (or project store when `--project` is set); older sessions without a store can still be inspected.
 
 Pick an existing checkpoint (`hasSnapshot: true`). When `--out` is omitted, `fork` and `run` create a fresh directory under `$DSH_HOME/replay-branches/` (or `<projectsDir>/<project>/branches/` when `--project` is set). If you pass `--out`, it must be a new directory whose parent exists, outside the source repository and snapshot store.
 

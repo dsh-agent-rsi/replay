@@ -91,9 +91,11 @@ dsh-replay replay --id "$ID" --event 0 --count 5
 dsh-replay inspect --id "$ID"
 # 若会话录制在某个 project 下，请传入 --project：
 dsh-replay inspect --id "$ID" --project bench-a --tree
+# 分级诊断投影、自动脱敏、blob 落盘与轨迹切片（v0.4.0+）：
+dsh-replay inspect --id "$ID" --detail diagnostic --failed-only --blob-dir ./blobs
 ```
 
-Turn 从 1 开始，Event 从 0 开始，读取范围包含起点。省略 `--store` 时，`inspect` 和 `replay` 会自动查找该会话对应的默认快照目录（传 `--project` 时自动定位项目库）；已有会话即使没有快照也可查看。`--text` 会输出消息和工具结果中的文本，可能包含敏感内容。
+Turn 从 1 开始，Event 从 0 开始，读取范围包含起点。省略 `--store` 时，`inspect` 和 `replay` 会自动查找该会话对应的默认快照目录（传 `--project` 时自动定位项目库）；已有会话即使没有快照也可查看。`--text` 会输出消息和工具结果中的文本，可能包含敏感内容；`--detail diagnostic|detailed` 会自动脱敏检测到的凭据并始终剔除隐藏推理/思维链流。
 
 选择一个已有快照（`hasSnapshot: true`）的事件进行分叉或重跑。省略 `--out` 时，会自动在 `$DSH_HOME/replay-branches/`（或项目模式下的 `<projectsDir>/<project>/branches/`）下创建全新目录；若显式指定 `--out`，该目录必须尚未创建、其父目录已存在，且位于源仓库和快照目录之外。
 

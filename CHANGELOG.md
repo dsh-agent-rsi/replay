@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+### Added
+- Graded diagnostic trace projection (`diagnostics.mjs`) for `dsh-replay inspect` via `--detail summary|diagnostic|detailed` (preserving default `summary` compatibility).
+- Mandatory secret redaction across env secrets, Bearer/Authorization headers, common API token prefixes, PEM blocks, and sensitive JSON keys (hidden reasoning/thinking streams remain stripped at every detail level).
+- UTF-8 codepoint-safe payload truncation with content-addressed blob persistence (`--max-payload-bytes`, `--blob-dir`) and composable trace slicing (`--step`, `--step-from`, `--step-to`, `--tools`, `--failed-only`, `--subagent`).
+- `record` telemetry (`model`, `provider`, `usage`, `steps`, `modelCalls`, `toolCalls`, `toolErrors`) and `--provider` / `--model` / `--reasoning-effort` overrides on `record`.
+
+### Changed
+- Updated CI and release workflow tested DeepSeek Harness toolchain to `0.3.0-rc.5`.
+- Aligned `README.md` and `README.zh-CN.md` positioning with AI-first experimental infrastructure.
+
+### Fixed
+- Preserved `agent-default-model` `provider` when partial `--model` / `--reasoning-effort` overrides are passed to `record` (`cli.mjs`, `plugin.mjs`), avoiding provider-missing Cordis patch failures.
+
 ## [0.2.1] - 2026-12-23
 
 ### Added
