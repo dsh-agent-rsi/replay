@@ -4,24 +4,51 @@ import { isAbsolute } from 'node:path'
 import { capture, defaultOut, defaultStore, hasSnapshot, NOT_RESTORED, restore, samePath } from './snapshots.mjs'
 import { select, plan } from './selection.mjs'
 import { drive } from './runner.mjs'
-import { collectOfflineTree, summarizeEvents } from './tree.mjs'
+import { collectCatalogChildren, collectOfflineTree, summarizeEvents } from './tree.mjs'
+import {
+  buildToolCallIndex,
+  collectEnvSecrets,
+  DEFAULT_MAX_PAYLOAD_BYTES,
+  filterTraceEvents,
+  projectDiagnosticEvent
+} from './diagnostics.mjs'
 
 export const name = 'dsh-rsi-replay'
 export const inject = ['sessions', 'sessionData', 'sessionPersistence']
 
-// Keep only visible text. Never forward raw model streams, reasoning or tool arguments.
-export function project(e, showText = false) {
-  const { type, seq, data } = e
-  const row = { seq, type, turn: data.turn, step: data.step }
-  if (type === 'tool/call') row.tool = data.name
-  if (type === 'tool/result') row.failed = Boolean(data.message?.isError)
-  if (type === 'turn/end') row.reason = data.reason?.kind
-  if (showText && ['user/message', 'assistant/message', 'tool/result'].includes(type)) {
-    const content = (data.message ?? data).content
-    row.text = typeof content === 'string' ? content : (content ?? [])
-      .filter(part => part.type === 'text').map(part => part.text).join('\n')
+// Default summary mode keeps only visible text and never forwards raw model streams,
+// reasoning, or tool arguments. Higher detail levels redact secrets and still exclude hidden reasoning.
+export function project(e, showTextOrOpts = false) {
+  if (showTextOrOpts && typeof showTextOrOpts === 'object') {
+    return projectDiagnosticEvent(e, showTextOrOpts)
   }
-  return row
+  return projectDiagnosticEvent(e, { detail: 'summary', showText: Boolean(showTextOrOpts) })
+}
+
+async function verifyDescendantSubagent(sessionData, rootId, rootEvents, fromSeq, targetId) {
+  const visited = new Set([rootId])
+  const queue = [{ events: fromSeq > 0 ? rootEvents.filter(e => e.seq >= fromSeq) : rootEvents }]
+  while (queue.length > 0) {
+    const current = queue.shift()
+    for (const entry of collectCatalogChildren(current.events, 0)) {
+      if (entry.id === targetId) return entry
+      if (visited.has(entry.id)) continue
+      visited.add(entry.id)
+      if (entry.mode === 'external') continue
+      try {
+        const child = await sessionData.open(entry.id, { mode: 'read' })
+        const count = child.persistedEventCount
+        const start = Number.isSafeInteger(child.inheritedEventCount) && child.inheritedEventCount > 0
+          ? child.inheritedEventCount : 0
+        if (Number.isSafeInteger(count) && count >= start) {
+          queue.push({ events: await child.readEvents(start, count) })
+        }
+      } catch {
+        // Unreadable intermediate log fails closed if target is only reachable below it.
+      }
+    }
+  }
+  return null
 }
 
 function resolveSessionStore(cfg, header, requireExplicitOrExisting = false) {
@@ -34,33 +61,104 @@ function resolveSessionStore(cfg, header, requireExplicitOrExisting = false) {
 async function query(ctx, cfg) {
   await ctx.get('loader')?.await()
   if (cfg.action === 'drive') return drive(ctx, cfg)
-  const data = await ctx.sessionData.open(cfg.id, { mode: 'read' })
-  const count = data.persistedEventCount
-  if (!Number.isSafeInteger(count)) throw new Error('Stored event count unavailable')
-  const events = await data.readEvents(0, count)
+  const rootData = await ctx.sessionData.open(cfg.id, { mode: 'read' })
+  const rootCount = rootData.persistedEventCount
+  if (!Number.isSafeInteger(rootCount)) throw new Error('Stored event count unavailable')
+  const rootEvents = await rootData.readEvents(0, rootCount)
   if (cfg.action === 'inspect' || cfg.action === 'replay') {
     const replay = cfg.action === 'replay'
+    let activeId = cfg.id
+    let data = rootData
+    let count = rootCount
+    let events = rootEvents
+    let subagentFloor = 0
+
+    if (cfg.subagentId) {
+      const rootInherited = Number.isSafeInteger(rootData.inheritedEventCount) && rootData.inheritedEventCount > 0
+        ? rootData.inheritedEventCount : 0
+      const matched = await verifyDescendantSubagent(ctx.sessionData, cfg.id, rootEvents, rootInherited, cfg.subagentId)
+      if (!matched) {
+        throw new Error(`Subagent ${cfg.subagentId} is not a recorded descendant of session ${cfg.id}`)
+      }
+      if (matched.mode === 'external') {
+        throw new Error(`Subagent ${cfg.subagentId} is external and has no local session log`)
+      }
+      activeId = cfg.subagentId
+      data = await ctx.sessionData.open(activeId, { mode: 'read' })
+      count = data.persistedEventCount
+      if (!Number.isSafeInteger(count)) throw new Error('Stored subagent event count unavailable')
+      events = await data.readEvents(0, count)
+      subagentFloor = Number.isSafeInteger(data.inheritedEventCount) && data.inheritedEventCount > 0
+        ? data.inheritedEventCount : 0
+    }
+
     if (!replay && cfg.at >= count) throw new Error('Invalid or unpersisted event sequence')
-    const range = replay ? select(events, cfg) : events.slice(0, (cfg.at ?? count - 1) + 1)
+    const rawRange = replay
+      ? select(events, cfg)
+      : events.slice(cfg.at == null ? subagentFloor : 0, (cfg.at ?? count - 1) + 1)
     const unit = cfg.turn == null ? 'event' : 'turn'
-    const returned = unit === 'event' ? range.length : range.filter(e => e.type === 'turn/end').length
-    const store = resolveSessionStore(cfg, data.header, true)
+    const returned = unit === 'event' ? rawRange.length : rawRange.filter(e => e.type === 'turn/end').length
+    const store = resolveSessionStore(cfg, rootData.header, true)
     let treeData = null
     if (!replay) {
       const inherited = Number.isSafeInteger(data.inheritedEventCount) && data.inheritedEventCount > 0
         ? data.inheritedEventCount : 0
-      const own = range.slice(inherited)
+      const own = rawRange.slice(cfg.at == null && cfg.subagentId ? 0 : inherited)
       if (cfg.tree || own.some(e => e.type === 'subagent/catalog')) {
-        treeData = await collectOfflineTree(ctx.sessionData, cfg.id, range, { fromSeq: inherited, cwd: data.header?.cwd ?? null })
+        treeData = await collectOfflineTree(ctx.sessionData, activeId, events.slice(0, (cfg.at ?? count - 1) + 1), {
+          fromSeq: inherited,
+          cwd: data.header?.cwd ?? rootData.header?.cwd ?? null
+        })
       }
     }
+
+    const detail = cfg.detail ?? 'summary'
+    const hasFilter = Boolean(cfg.stepRange || (Array.isArray(cfg.tools) && cfg.tools.length > 0) || cfg.failedOnly)
+    const filteredRange = hasFilter
+      ? filterTraceEvents(rawRange, {
+          stepRange: cfg.stepRange ?? null,
+          tools: cfg.tools ?? null,
+          failedOnly: Boolean(cfg.failedOnly),
+          allEvents: events
+        })
+      : rawRange
+    const needToolIndex = detail !== 'summary'
+    const toolCallIndex = needToolIndex ? buildToolCallIndex(events) : null
+    const envSecrets = detail !== 'summary' ? collectEnvSecrets() : null
+    const maxPayloadBytes = cfg.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES
+    const blobDir = cfg.blobDir ?? null
+
     return {
-      id: cfg.id, count, at: range.at(-1)?.seq ?? null,
+      id: activeId,
+      ...(cfg.subagentId && { rootId: cfg.id, subagentId: cfg.subagentId }),
+      ...(cfg.detail !== undefined && { detail }),
+      count,
+      at: rawRange.at(-1)?.seq ?? null,
       ...(store && { store }),
-      ...(replay && { mode: 'history', modelCalls: 0, from: range[0].seq, unit, returned,
-        requested: cfg.count, partial: returned !== cfg.count, eventsRead: range.length }),
-      events: range.map(e => {
-        const row = project(e, cfg.text)
+      ...(replay && {
+        mode: 'history',
+        modelCalls: 0,
+        from: rawRange[0].seq,
+        unit,
+        returned,
+        requested: cfg.count,
+        partial: returned !== cfg.count,
+        eventsRead: rawRange.length
+      }),
+      ...(hasFilter && {
+        filtered: true,
+        scannedEvents: rawRange.length,
+        matchedEvents: filteredRange.length
+      }),
+      events: filteredRange.map(e => {
+        const row = projectDiagnosticEvent(e, {
+          detail,
+          showText: Boolean(cfg.text),
+          maxPayloadBytes,
+          blobDir,
+          envSecrets,
+          toolCallIndex
+        })
         if (store && ['step/start', 'step/end'].includes(e.type))
           row.hasSnapshot = hasSnapshot(store, data.header, e.seq)
         return row
@@ -68,6 +166,8 @@ async function query(ctx, cfg) {
       ...(treeData && { subagents: treeData.subagents, graph: treeData.graph })
     }
   }
+  const data = rootData
+  const events = rootEvents
   const store = resolveSessionStore(cfg, data.header, false)
   const out = cfg.out || defaultOut(cfg.id)
   if (!out || !store) throw new Error('Missing workspace paths')

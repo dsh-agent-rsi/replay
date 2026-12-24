@@ -557,7 +557,34 @@ test('multi-agent subagent run tracks full tree accounting, DAG graph, maxTreeSt
     assert.equal(subCp.step, 1)
     assert.match(subCp.commit, /^[a-f0-9]{40}$/)
 
-    // Phase 2: isolated subagent turn-start replay & compare, plus mid-turn rejection
+    // Phase 2: isolated subagent turn-start replay & compare, diagnostic tool-arg projection, and subagent drill-down
+    const parentDiag = runCliJson([
+      'inspect', '--id', delegatedRec.id, '--detail', 'diagnostic', '--tools', 'subagent'
+    ], { cwd: sb.root, env })
+    assert.equal(parentDiag.detail, 'diagnostic')
+    assert.equal(parentDiag.filtered, true)
+    const subCallRow = parentDiag.events.find(e => e.type === 'tool/call' && e.tool === 'subagent')
+    assert.ok(subCallRow, 'Expected diagnostic subagent tool/call row')
+    assert.equal(subCallRow.args?.name, 'worker')
+    assert.match(String(subCallRow.args?.prompt ?? ''), /SUBAGENT_WORKER_TASK/)
+
+    const subDrill = runCliJson([
+      'inspect', '--id', delegatedRec.id, '--subagent', subCp.id, '--detail', 'detailed', '--tools', 'read'
+    ], { cwd: sb.root, env })
+    assert.equal(subDrill.id, subCp.id)
+    assert.equal(subDrill.rootId, delegatedRec.id)
+    assert.equal(subDrill.subagentId, subCp.id)
+    const subReadCall = subDrill.events.find(e => e.type === 'tool/call' && e.tool === 'read')
+    assert.ok(subReadCall)
+    assert.deepEqual(subReadCall.args, { file_path: 'example.txt' })
+
+    // Fail-closed when --subagent is not a descendant of --id
+    const bogusSubRes = runCli([
+      'inspect', '--id', delegatedRec.id, '--subagent', recorded.id, '--detail', 'diagnostic'
+    ], { cwd: sb.root, env })
+    assert.equal(bogusSubRes.status, 1)
+    assert.match(JSON.parse(bogusSubRes.stdout).error.message, /not a recorded descendant/)
+
     const childInspect = runCliJson(['inspect', '--id', subCp.id, '--store', delegatedRec.store], { cwd: sb.root, env })
     assert.ok(childInspect.events.some(e => e.seq === subCp.seq && e.type === 'step/start' && e.step === 1 && e.hasSnapshot === true))
 

@@ -1933,3 +1933,177 @@ test('record accepts model overrides, builds agent-default-model patch, parses p
   }
 })
 
+test('diagnostic & detailed projections redact secrets, omit hidden reasoning, enforce UTF-8 byte boundaries, and persist blobs', async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const {
+    buildToolCallIndex,
+    collectEnvSecrets,
+    filterTraceEvents,
+    projectDiagnosticEvent,
+    redactText,
+    redactValue,
+    truncateUtf8Head
+  } = await import('./diagnostics.mjs')
+  const { parseArgs, validateInput } = await import('./cli.mjs')
+
+  // 1. Exact UTF-8 multi-byte truncation boundaries (3-byte CJK + 4-byte emoji): N-1, N, N+1 with zero U+FFFD
+  const utf8Sample = 'A中文🧪B' // 'A'(1) + '中'(3) + '文'(3) + '🧪'(4) + 'B'(1) = 12 bytes
+  assert.deepEqual(truncateUtf8Head(utf8Sample, 12), { text: 'A中文🧪B', truncated: false, originalBytes: 12 })
+  assert.deepEqual(truncateUtf8Head(utf8Sample, 11), { text: 'A中文🧪', truncated: true, originalBytes: 12 })
+  assert.deepEqual(truncateUtf8Head(utf8Sample, 10), { text: 'A中文', truncated: true, originalBytes: 12 })
+  assert.deepEqual(truncateUtf8Head(utf8Sample, 7), { text: 'A中文', truncated: true, originalBytes: 12 })
+  assert.deepEqual(truncateUtf8Head(utf8Sample, 6), { text: 'A中', truncated: true, originalBytes: 12 })
+  assert.deepEqual(truncateUtf8Head(utf8Sample, 3), { text: 'A', truncated: true, originalBytes: 12 })
+  for (let b = 1; b <= 13; b++) {
+    assert.equal(truncateUtf8Head(utf8Sample, b).text.includes('\uFFFD'), false, `corrupted UTF-8 at boundary ${b}`)
+  }
+
+  // 2. Env secret extraction + structured and inline redaction
+  const fakeEnv = {
+    CUSTOM_API_KEY: 'super-secret-value-12345',
+    SHORT_TOKEN: 'tiny',
+    APPROVAL_AUTH: 'read-only',
+    PUBLIC_PATH: '/usr/local/bin/very-long-benign-path'
+  }
+  const envSecrets = collectEnvSecrets(fakeEnv)
+  assert.deepEqual(envSecrets, ['super-secret-value-12345'])
+  const leaked = 'Header Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 key=sk-abcdefghijklmnopqrstuvwxyz12345 env=super-secret-value-12345 path=/usr/local/bin/very-long-benign-path'
+  const cleaned = redactText(leaked, envSecrets)
+  assert.equal(cleaned.includes('eyJhbGci'), false)
+  assert.equal(cleaned.includes('sk-abcdef'), false)
+  assert.equal(cleaned.includes('super-secret-value-12345'), false)
+  assert.equal(cleaned.includes('/usr/local/bin/very-long-benign-path'), true)
+
+  const redactedObj = redactValue({
+    sql: 'SELECT * FROM orders WHERE note != "super-secret-value-12345"',
+    apiKey: 'plain-key-value',
+    nested: { client_secret: 'abc', limit: 10 }
+  }, envSecrets)
+  assert.equal(redactedObj.apiKey, '[REDACTED]')
+  assert.equal(redactedObj.nested.client_secret, '[REDACTED]')
+  assert.equal(redactedObj.nested.limit, 10)
+  assert.match(redactedObj.sql, /\[REDACTED:ENV\]/)
+  assert.equal(
+    redactText('{"api_key": "my-secret-val", "password": "super-secret-pass"}', envSecrets),
+    '{"api_key": "[REDACTED]", "password": "[REDACTED]"}'
+  )
+
+  // 3. Summary vs Diagnostic vs Detailed + Blob persistence + Slice filtering (>= 2 tools, >= 2 steps)
+  const blobDir = mkdtempSync(join(tmpdir(), 'dsh-replay-blobs-'))
+  try {
+    const bigSql = 'SELECT ' + 'col_x, '.repeat(30) + '1 FROM orders -- token=sk-1234567890abcdefghijklmnop'
+    const syntheticEvents = [
+      { seq: 0, type: 'turn/start', data: { turn: 1, tools: [{ name: 'readonly-sql' }, { name: 'read' }] } },
+      { seq: 1, type: 'step/start', data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', data: { turn: 1, step: 1, source: { kind: 'user' }, content: [{ type: 'text', text: 'Run revenue query' }] } },
+      {
+        seq: 3,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          model: 'deepseek-flash',
+          stopReason: 'tool-calls',
+          usage: { inputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 0, outputTokens: 20, reasoningTokens: 15 },
+          content: [
+            { type: 'reasoning', text: 'SECRET_CHAIN_OF_THOUGHT_MUST_NEVER_LEAK' },
+            { type: 'text', text: 'Checking schema and running query.' },
+            { type: 'tool-call', id: 'call-sql-1', name: 'readonly-sql' }
+          ]
+        }
+      },
+      { seq: 4, type: 'tool/call', data: { turn: 1, step: 1, id: 'call-sql-1', name: 'readonly-sql', arguments: JSON.stringify({ query: bigSql, api_key: 'must-hide' }) } },
+      { seq: 5, type: 'tool/result', data: { turn: 1, step: 1, toolCallId: 'call-sql-1', exitCode: 1, error: { code: 'SQLITE_ERROR', detail: 'no such column: col_x' }, message: { isError: true, content: [{ type: 'text', text: 'Error: no such column col_x (Bearer abcdefghijklmnopqrstuvwxyz1234)' }] } } },
+      { seq: 6, type: 'step/end', data: { turn: 1, step: 1 } },
+      { seq: 7, type: 'step/start', data: { turn: 1, step: 2 } },
+      { seq: 8, type: 'tool/call', data: { turn: 1, step: 2, id: 'call-read-2', name: 'read', arguments: JSON.stringify({ file_path: 'schema.sql' }) } },
+      { seq: 9, type: 'tool/result', data: { turn: 1, step: 2, toolCallId: 'call-read-2', message: { isError: false, content: [{ type: 'text', text: 'CREATE TABLE orders (id INT);' }, { type: 'image', data: 'AAAA' }] } } },
+      { seq: 10, type: 'compaction', data: { turn: 1, step: 2, beforeTokens: 4000, afterTokens: 900, summary: 'Compacted step 1' } }
+    ]
+
+    const idx = buildToolCallIndex(syntheticEvents)
+
+    // Summary never leaks args or structured result
+    const sumCall = projectDiagnosticEvent(syntheticEvents[4], { detail: 'summary', showText: true, toolCallIndex: idx })
+    assert.equal(sumCall.args, undefined)
+    assert.equal(sumCall.toolCallId, undefined)
+
+    // Diagnostic redacts secrets, omits reasoning, bounds large args, and writes redacted blob
+    const diagMsg = projectDiagnosticEvent(syntheticEvents[3], { detail: 'diagnostic', envSecrets, toolCallIndex: idx })
+    assert.equal(diagMsg.text, 'Checking schema and running query.')
+    assert.equal(JSON.stringify(diagMsg).includes('SECRET_CHAIN_OF_THOUGHT'), false)
+    assert.equal(diagMsg.usage, undefined)
+
+    const diagCall = projectDiagnosticEvent(syntheticEvents[4], {
+      detail: 'diagnostic',
+      maxPayloadBytes: 96,
+      blobDir,
+      envSecrets,
+      toolCallIndex: idx
+    })
+    assert.equal(diagCall.toolCallId, 'call-sql-1')
+    assert.equal(diagCall.argsTruncated, true)
+    assert.ok(diagCall.argsOriginalBytes > 96)
+    assert.match(diagCall.argsBlobRef, /^[a-f0-9]{64}\.txt$/)
+    const blobContent = readFileSync(join(blobDir, diagCall.argsBlobRef), 'utf8')
+    assert.equal(blobContent.includes('sk-123456'), false)
+    assert.equal(blobContent.includes('must-hide'), false)
+    assert.equal(blobContent.includes('[REDACTED]'), true)
+
+    const diagRes = projectDiagnosticEvent(syntheticEvents[5], { detail: 'diagnostic', envSecrets, toolCallIndex: idx })
+    assert.equal(diagRes.tool, 'readonly-sql')
+    assert.equal(diagRes.toolCallId, 'call-sql-1')
+    assert.equal(diagRes.failed, true)
+    assert.equal(diagRes.result.exitCode, 1)
+    assert.deepEqual(diagRes.result.structured, { code: 'SQLITE_ERROR', detail: 'no such column: col_x' })
+    assert.equal(diagRes.result.text.includes('abcdefghijklmnopqrstuvwxyz1234'), false)
+
+    // Detailed adds usage, toolDefinitions, compaction, and binary part omission markers while still stripping reasoning
+    const detStart = projectDiagnosticEvent(syntheticEvents[0], { detail: 'detailed', envSecrets, toolCallIndex: idx })
+    assert.deepEqual(detStart.toolDefinitions, ['readonly-sql', 'read'])
+    const detMsg = projectDiagnosticEvent(syntheticEvents[3], { detail: 'detailed', envSecrets, toolCallIndex: idx })
+    assert.equal(detMsg.model, 'deepseek-flash')
+    assert.equal(detMsg.usage.reasoningTokens, 15)
+    assert.equal(JSON.stringify(detMsg).includes('SECRET_CHAIN_OF_THOUGHT'), false)
+    const detReadRes = projectDiagnosticEvent(syntheticEvents[9], { detail: 'detailed', envSecrets, toolCallIndex: idx })
+    assert.deepEqual(detReadRes.result.parts, [{ type: 'image', omittedBinary: true }])
+    const detCompact = projectDiagnosticEvent(syntheticEvents[10], { detail: 'detailed', envSecrets, toolCallIndex: idx })
+    assert.deepEqual(detCompact.compaction, { beforeTokens: 4000, afterTokens: 900, summary: 'Compacted step 1' })
+
+    // Slice filters: failedOnly pairs failed result with its tool/call; tools filter keeps only matching tool pairs; stepRange filters step
+    const failedSlice = filterTraceEvents(syntheticEvents, { failedOnly: true })
+    assert.deepEqual(failedSlice.map(e => e.seq), [4, 5])
+    const readToolSlice = filterTraceEvents(syntheticEvents, { tools: ['read'] })
+    assert.deepEqual(readToolSlice.map(e => e.seq), [8, 9])
+    const step2Slice = filterTraceEvents(syntheticEvents, { stepRange: [2, 2] })
+    assert.deepEqual(step2Slice.map(e => e.seq), [7, 8, 9, 10])
+    const emptyCombined = filterTraceEvents(syntheticEvents, { stepRange: [2, 2], failedOnly: true })
+    assert.deepEqual(emptyCombined, [])
+
+    // CLI option parsing and conflict validation
+    const parsedInspect = validateInput(parseArgs([
+      'inspect', '--id', 's-1', '--detail', 'diagnostic',
+      '--step-from', '1', '--step-to', '3',
+      '--tools', 'readonly-sql,read', '--failed-only',
+      '--subagent', 'sub-1', '--max-payload-bytes', '512'
+    ]))
+    assert.equal(parsedInspect.options.detail, 'diagnostic')
+    assert.deepEqual(parsedInspect.options.stepRange, [1, 3])
+    assert.deepEqual(parsedInspect.options.tools, ['readonly-sql', 'read'])
+    assert.equal(parsedInspect.options.failedOnly, true)
+    assert.equal(parsedInspect.options.subagentId, 'sub-1')
+    assert.equal(parsedInspect.options.maxPayloadBytes, 512)
+
+    assert.throws(() => validateInput({ action: 'inspect', id: 's-1', detail: 'raw' }), /Invalid detail/)
+    assert.throws(() => validateInput({ action: 'inspect', id: 's-1', step: 1, stepFrom: 1 }), /Cannot combine/)
+    assert.throws(() => validateInput({ action: 'inspect', id: 's-1', stepFrom: 4, stepTo: 2 }), /stepFrom cannot exceed stepTo/)
+    assert.throws(() => validateInput({ action: 'inspect', id: 's-1', tools: [] }), /Invalid value for tools/)
+    assert.throws(() => validateInput({ action: 'inspect', id: 's-1', maxPayloadBytes: 32 }), /maxPayloadBytes/)
+    assert.throws(() => validateInput({ action: 'inspect', id: 's-1', subagent: 'a', subagentId: 'b' }), /not both/)
+  } finally {
+    rmSync(blobDir, { recursive: true, force: true })
+  }
+})
+

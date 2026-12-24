@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { attachWorkspaceDiffs, buildComparison } from './compare.mjs'
+import { DETAIL_LEVELS, MAX_MAX_PAYLOAD_BYTES, MIN_MAX_PAYLOAD_BYTES } from './diagnostics.mjs'
 import {
   canonicalPath,
   findProjectSession,
@@ -29,28 +30,35 @@ const pluginPath = fileURLToPath(new URL('./plugin.mjs', import.meta.url)).repla
 const MAX_REPEATS = 20
 const MAX_EXPANDED_ARMS = 50
 const variantFields = ['inject', 'prompt', 'system', 'provider', 'model', 'reasoningEffort', 'patch']
+const diagnosticFilterFields = [
+  'detail', 'step', 'stepFrom', 'stepTo', 'stepRange',
+  'tools', 'failedOnly', 'subagent', 'subagentId', 'maxPayloadBytes', 'blobDir'
+]
 const actions = {
   record: ['prompt', 'store', 'account', 'permissionMode', 'approvalPolicy', 'project', 'task', 'provider', 'model', 'reasoningEffort'],
   recorder: ['store', 'out', 'account'],
   list: ['project', 'task'],
-  inspect: ['id', 'at', 'event', 'store', 'text', 'tree', 'project'],
-  replay: ['id', 'at', 'event', 'turn', 'count', 'store', 'text', 'project'],
+  inspect: ['id', 'at', 'event', 'store', 'text', 'tree', 'project', ...diagnosticFilterFields],
+  replay: ['id', 'at', 'event', 'turn', 'count', 'store', 'text', 'project', ...diagnosticFilterFields],
   fork: ['id', 'at', 'event', 'turn', 'store', 'out', 'project'],
   run: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', 'project', ...variantFields],
   compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', 'variants', 'name', 'repeats', 'project', ...variantFields]
 }
 
-const boolFields = new Set(['account', 'text', 'tree'])
-const intFields = new Set(['count', 'turn', 'event', 'at', 'maxSteps', 'maxTreeSteps', 'repeats'])
+const boolFields = new Set(['account', 'text', 'tree', 'failedOnly'])
+const intFields = new Set(['count', 'turn', 'event', 'at', 'maxSteps', 'maxTreeSteps', 'repeats', 'step', 'stepFrom', 'stepTo', 'maxPayloadBytes'])
 const freeTextFields = new Set(['prompt', 'inject', 'system'])
 const armAllowedFields = new Set(['name', 'maxSteps', 'maxTreeSteps', 'account', 'out', ...variantFields])
+const TOOL_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._:/-]{0,127}$/
 
 const help = `dsh-replay (dsh-rsi-replay) ${pkg.version}
   record (<PROMPT> | --prompt TEXT) [--project NAME] [--task ID] [--store DIR] [--account] [--permission-mode MODE] [--approval-policy ask|never] [--provider P] [--model M] [--reasoning-effort E]
   recorder --out PATCH.yml [--store DIR] [--account]
   list [--project NAME [--task ID]]
-  inspect --id ID [--project NAME] [--event N] [--store DIR] [--text] [--tree]
-  replay --id ID [--project NAME] (--turn N | --event N) [--count N] [--store DIR] [--text]
+  inspect --id ID [--project NAME] [--event N] [--store DIR] [--text] [--tree] [--detail summary|diagnostic|detailed]
+          [--subagent SUB_ID] [--step N | [--step-from N] [--step-to N]] [--tools T1,T2] [--failed-only] [--max-payload-bytes N] [--blob-dir DIR]
+  replay --id ID [--project NAME] (--turn N | --event N) [--count N] [--store DIR] [--text] [--detail summary|diagnostic|detailed]
+         [--subagent SUB_ID] [--step N | [--step-from N] [--step-to N]] [--tools T1,T2] [--failed-only] [--max-payload-bytes N] [--blob-dir DIR]
   fork --id ID [--project NAME] (--turn N | --event N) [--store DIR] [--out NEW_DIR]
   run --id ID [--project NAME] (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--max-tree-steps N] [--account]
       [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE]
@@ -105,6 +113,35 @@ export function parseArgs(args) {
   return input
 }
 
+function parseToolsList(value) {
+  const rawList = Array.isArray(value)
+    ? value
+    : (typeof value === 'string' ? value.split(',') : null)
+  if (!rawList || rawList.length === 0) throw new Error('Invalid value for tools')
+  const seen = new Set()
+  const out = []
+  for (const item of rawList) {
+    if (typeof item !== 'string') throw new Error('Invalid value for tools')
+    const trimmed = item.trim()
+    if (!trimmed || !TOOL_NAME_RE.test(trimmed)) throw new Error('Invalid value for tools')
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
+function validateStepRangeArray(value) {
+  if (!Array.isArray(value) || value.length !== 2) throw new Error('Invalid value for stepRange')
+  const [from, to] = value
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) ||
+      from < 1 || to < 1 || from > 2147483647 || to > 2147483647 || from > to) {
+    throw new Error('Invalid value for stepRange')
+  }
+  return [from, to]
+}
+
 function validateField(field, value) {
   if (boolFields.has(field)) {
     if (typeof value !== 'boolean') throw new Error('Invalid flag ' + field)
@@ -114,13 +151,25 @@ function validateField(field, value) {
     if (!['number', 'string'].includes(typeof value) || !/^\d+$/.test(String(value)) ||
         Number(value) > 2147483647 || (Number(value) < 1 && !['at', 'event'].includes(field)))
       throw new Error('Invalid number for ' + field)
-    return Number(value)
+    const num = Number(value)
+    if (field === 'maxPayloadBytes' && (num < MIN_MAX_PAYLOAD_BYTES || num > MAX_MAX_PAYLOAD_BYTES)) {
+      throw new Error(`maxPayloadBytes must be between ${MIN_MAX_PAYLOAD_BYTES} and ${MAX_MAX_PAYLOAD_BYTES}`)
+    }
+    return num
   }
   if (freeTextFields.has(field)) {
     if (typeof value !== 'string' || !value.trim() || value.includes('\0'))
       throw new Error('Invalid value for ' + field)
     return value
   }
+  if (field === 'detail') {
+    if (typeof value !== 'string' || !DETAIL_LEVELS.includes(value)) {
+      throw new Error(`Invalid detail "${String(value)}": expected one of ${DETAIL_LEVELS.join(', ')}`)
+    }
+    return value
+  }
+  if (field === 'tools') return parseToolsList(value)
+  if (field === 'stepRange') return validateStepRangeArray(value)
   if (field === 'project') return validateProjectName(value)
   if (field === 'task') return validateTaskId(value)
   if (field === 'approvalPolicy') {
@@ -222,6 +271,32 @@ export function validateInput(input) {
       continue
     }
     clean[field] = validateField(field, value)
+  }
+
+  if (clean.subagent !== undefined && clean.subagentId !== undefined) {
+    throw new Error('Specify either subagent or subagentId, not both')
+  }
+  if (clean.subagent !== undefined) {
+    clean.subagentId = clean.subagent
+    delete clean.subagent
+  }
+
+  const hasSingleStep = clean.step !== undefined
+  const hasFromOrTo = clean.stepFrom !== undefined || clean.stepTo !== undefined
+  const hasRangeTuple = clean.stepRange !== undefined
+  if ((hasSingleStep ? 1 : 0) + (hasFromOrTo ? 1 : 0) + (hasRangeTuple ? 1 : 0) > 1) {
+    throw new Error('Cannot combine step, stepRange, and stepFrom/stepTo')
+  }
+  if (hasSingleStep) {
+    clean.stepRange = [clean.step, clean.step]
+    delete clean.step
+  } else if (hasFromOrTo) {
+    const from = clean.stepFrom ?? 1
+    const to = clean.stepTo ?? 2147483647
+    if (from > to) throw new Error('stepFrom cannot exceed stepTo')
+    clean.stepRange = [from, to]
+    delete clean.stepFrom
+    delete clean.stepTo
   }
 
   if ((action === 'list' || action === 'record') && clean.task !== undefined && !clean.project) {
@@ -948,6 +1023,13 @@ export function invoke(rawInput, deps = {}) {
   if (options.turn != null) config.turn = options.turn
   if (store) config.store = store
   if (explicitOut) config.out = explicitOut
+  if (options.detail !== undefined) config.detail = options.detail
+  if (options.stepRange !== undefined) config.stepRange = options.stepRange
+  if (options.tools !== undefined) config.tools = options.tools
+  if (options.failedOnly) config.failedOnly = true
+  if (options.subagentId !== undefined) config.subagentId = options.subagentId
+  if (options.maxPayloadBytes !== undefined) config.maxPayloadBytes = options.maxPayloadBytes
+  if (options.blobDir !== undefined) config.blobDir = resolve(options.blobDir)
 
   const patch = buildPatch(action, config, Boolean(options.account))
   let res
