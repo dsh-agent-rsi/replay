@@ -352,18 +352,23 @@ export function buildPatch(action, entryConfig, account = false, modelOverride =
   const hasModelOverride = Boolean(
     modelOverride && (modelOverride.provider || modelOverride.model || modelOverride.reasoningEffort)
   )
-  if (account || hasModelOverride) {
+  const effectiveProvider = modelOverride?.provider || (account ? 'deepseek-account' : null)
+  const effectiveModel = modelOverride?.model || (account ? 'deepseek-flash' : null)
+  const patchDefaultModel = Boolean(effectiveProvider && effectiveModel)
+  if (patchDefaultModel) {
     const cfg = {
-      ...(account && { provider: 'deepseek-account', model: 'deepseek-flash' }),
-      ...(modelOverride?.provider && { provider: modelOverride.provider }),
-      ...(modelOverride?.model && { model: modelOverride.model }),
+      provider: effectiveProvider,
+      model: effectiveModel,
       ...(modelOverride?.reasoningEffort && { reasoningEffort: modelOverride.reasoningEffort })
     }
     patch.push({ id: 'agent-default-model', config: cfg })
   }
+  const pluginEntryConfig = (!patchDefaultModel && hasModelOverride)
+    ? { ...entryConfig, modelOverride }
+    : entryConfig
   if (action !== 'recorder' && action !== 'record')
     patch.push({ id: 'headless-runner', disabled: true })
-  patch.push({ insert: [{ id: 'dsh-rsi-replay-command', name: pluginPath, config: entryConfig }] })
+  patch.push({ insert: [{ id: 'dsh-rsi-replay-command', name: pluginPath, config: pluginEntryConfig }] })
   return patch
 }
 

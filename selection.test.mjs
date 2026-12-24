@@ -1838,6 +1838,16 @@ test('record accepts model overrides, builds agent-default-model patch, parses p
     model: 'deepseek-v4-pro',
     reasoningEffort: 'medium'
   })
+  for (const partial of [
+    { model: 'fixture-v2' },
+    { reasoningEffort: 'high' },
+    { provider: 'custom' }
+  ]) {
+    const partialPatch = buildPatch('record', { action: 'recorder', root: '/r', store: '/s' }, false, partial)
+    assert.equal(partialPatch.some(p => p.id === 'agent-default-model'), false)
+    const pluginRow = partialPatch.find(p => Array.isArray(p.insert))?.insert?.find(i => i.id === 'dsh-rsi-replay-command')
+    assert.deepEqual(pluginRow?.config?.modelOverride, partial)
+  }
 
   // 3. parseRecordStderr filters by sessionId, picks last matching summary, and returns null when missing
   const stderrLines = [
@@ -1927,6 +1937,89 @@ test('record accepts model overrides, builds agent-default-model patch, parses p
     assert.equal(last.modelCalls, 1)
     assert.deepEqual(last.usage, { inputTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 0, outputTokens: 30, reasoningTokens: 5 })
     assert.deepEqual(last.model, { provider: 'deepseek-account', model: 'deepseek-flash' })
+
+    // 5. Partial modelOverride merges onto agentDefaultModel.currentSelection() without clobbering provider
+    logged.length = 0
+    let overrideHandler = null
+    const baseSvc = { currentSelection: () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }) }
+    const overrideCtx = {
+      on(ev, fn) { if (ev === 'session/event') overrideHandler = fn },
+      get(name) { return name === 'agentDefaultModel' ? baseSvc : null }
+    }
+    apply(overrideCtx, {
+      action: 'recorder',
+      root: base,
+      store: join(base, 'store'),
+      modelOverride: { model: 'fixture-v2', reasoningEffort: 'low' }
+    })
+    assert.deepEqual(baseSvc.currentSelection(), {
+      provider: 'deepseek-account',
+      model: 'fixture-v2',
+      reasoningEffort: 'low'
+    })
+    overrideHandler({ id: 'sess-ovr', header: { cwd: base } }, { seq: 0, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    const ovrSummaries = logged
+      .map(line => { try { return JSON.parse(line) } catch { return null } })
+      .filter(obj => obj?.replay === 'record_summary' && obj.id === 'sess-ovr')
+    assert.equal(ovrSummaries.length, 1)
+    assert.deepEqual(ovrSummaries[0].model, {
+      provider: 'deepseek-account',
+      model: 'fixture-v2',
+      reasoningEffort: 'low'
+    })
+
+    // 5b. Route-changing partial --model drops inherited reasoningEffort from previous route
+    const routeSvc = { currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' }) }
+    apply({
+      on() {},
+      get(name) { return name === 'agentDefaultModel' ? routeSvc : null }
+    }, {
+      action: 'recorder',
+      root: base,
+      store: join(base, 'store'),
+      modelOverride: { model: 'deepseek-chat' }
+    })
+    assert.deepEqual(routeSvc.currentSelection(), {
+      provider: 'deepseek-official',
+      model: 'deepseek-chat'
+    })
+
+    // 5c. Same-route partial --reasoning-effort preserves provider & model
+    const effortSvc = { currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'low' }) }
+    apply({
+      on() {},
+      get(name) { return name === 'agentDefaultModel' ? effortSvc : null }
+    }, {
+      action: 'recorder',
+      root: base,
+      store: join(base, 'store'),
+      modelOverride: { reasoningEffort: 'high' }
+    })
+    assert.deepEqual(effortSvc.currentSelection(), {
+      provider: 'deepseek-official',
+      model: 'deepseek-reasoner',
+      reasoningEffort: 'high'
+    })
+
+    // 5d. Deferred ctx.inject(['agentDefaultModel'], ...) wraps service registered after apply()
+    let injectCb = null
+    const deferredSvc = { currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' }) }
+    apply({
+      on() {},
+      get() { return null },
+      inject(deps, fn) { if (deps.includes('agentDefaultModel')) injectCb = fn }
+    }, {
+      action: 'recorder',
+      root: base,
+      store: join(base, 'store'),
+      modelOverride: { model: 'deepseek-chat' }
+    })
+    assert.ok(injectCb, 'Expected ctx.inject registration for agentDefaultModel')
+    injectCb({ get: name => (name === 'agentDefaultModel' ? deferredSvc : null) })
+    assert.deepEqual(deferredSvc.currentSelection(), {
+      provider: 'deepseek-official',
+      model: 'deepseek-chat'
+    })
   } finally {
     console.error = origErr
     rmSync(base, { recursive: true, force: true })

@@ -203,6 +203,38 @@ export function apply(ctx, cfg) {
     cfg = { action: 'recorder', root: process.cwd(), store }
   }
   if (cfg.action === 'recorder') {
+    const override = cfg.modelOverride
+    if (override && (override.provider || override.model || override.reasoningEffort)) {
+      const wrapDefaultModel = svc => {
+        if (!svc || typeof svc.currentSelection !== 'function' || svc.__dshReplayModelOverrideApplied) return
+        const orig = svc.currentSelection.bind(svc)
+        Object.defineProperty(svc, 'currentSelection', {
+          value: () => {
+            const base = orig() || {}
+            const { reasoningEffort: baseEffort, ...rest } = base
+            const provider = override.provider ?? base.provider
+            const model = override.model ?? base.model
+            const sameRoute = base.provider === provider && base.model === model
+            const reasoningEffort = override.reasoningEffort ?? (sameRoute ? baseEffort : undefined)
+            return {
+              ...rest,
+              ...(provider !== undefined && { provider }),
+              ...(model !== undefined && { model }),
+              ...(reasoningEffort !== undefined && { reasoningEffort })
+            }
+          },
+          configurable: true,
+          writable: true
+        })
+        Object.defineProperty(svc, '__dshReplayModelOverrideApplied', {
+          value: true,
+          configurable: true
+        })
+      }
+      const existing = ctx.get?.('agentDefaultModel')
+      if (existing) wrapDefaultModel(existing)
+      else ctx.inject?.(['agentDefaultModel'], child => wrapDefaultModel(child.get?.('agentDefaultModel') ?? child.agentDefaultModel))
+    }
     const recordedEventsBySession = new Map()
     const recordedModelBySession = new Map()
     const SUMMARY_EVENTS = new Set(['assistant/message', 'assistant/attempt', 'step/end', 'turn/end'])
