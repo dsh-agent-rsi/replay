@@ -4,7 +4,7 @@ All notable changes to `@dsh-agent-rsi/replay` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-26
 
 ### Added
 - Deterministic balanced-block execution scheduling (`ORDER_POLICIES`: `"fixed" | "balanced_block"`, CLI `--order-policy` and `--order-seed`, JSON `orderPolicy`/`orderSeed`) for `compare`, using SHA-256 seeded cyclic block rotation while preserving logical `arms[]` display order and legacy `"fixed"` default.

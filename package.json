@@ -1,6 +1,6 @@
 {
   "name": "@dsh-agent-rsi/replay",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Replay DeepSeek Harness turns and events, restore tracked files, and run bounded branches.",
   "type": "module",
   "main": "./plugin.mjs",
