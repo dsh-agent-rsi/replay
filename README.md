@@ -159,3 +159,5 @@ npm run test:all
 ```
 
 The smoke test runs real `dsh` and `git` with a synthetic model stream and the real file reader/writer in disposable profiles, and verifies variant injection, A/B workspace diffs, non-ignored untracked snapshots, standalone `npm install` (`dsh-replay`), and `dsh plugin add` tarball installation. For agent integration, see the [v1 contract](PROTOCOL.md).
+
+`compare` also supports `--order-policy fixed|balanced_block` and `--order-seed <STR>` to deterministically rotate repeat blocks (`AB/BA`, cyclic rotation for `K >= 3`) while preserving logical `arms[]` order, stamping `role` / `pairKey` / `scheduling`, and returning `baselineMissing: true` if the baseline arm fails.

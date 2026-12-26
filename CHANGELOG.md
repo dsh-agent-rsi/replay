@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Deterministic balanced-block execution scheduling (`ORDER_POLICIES`: `"fixed" | "balanced_block"`, CLI `--order-policy` and `--order-seed`, JSON `orderPolicy`/`orderSeed`) for `compare`, using SHA-256 seeded cyclic block rotation while preserving logical `arms[]` display order and legacy `"fixed"` default.
+- Explicit arm identity metadata (`role`: `"baseline" | "treatment"`, `executionIndex`, `blockIndex`, `pairKey`) and top-level `scheduling` provenance (`plannedOrder`, `actualOrder`, `positionCounts`, `blockBalanceComplete`, `coldStart`, `cacheVisibility`) on full, progress, and partial `compare` payloads.
+- Explicit `baselineGroup` lookup in `buildComparison` (`compare.mjs`), returning `{ baseline, baselineMissing: true, deltas: [] }` instead of promoting a treatment arm when the baseline arm is absent or failed during partial recovery.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

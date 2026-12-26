@@ -52,3 +52,7 @@ printf '{"action":"replay","id":"%s","event":0,"count":3}\n' "$ID" | node cli.mj
 - `usage.inputTokens` 不含缓存读写；`cacheReadTokens`、`cacheWriteTokens`、`outputTokens` 和 `reasoningTokens` 为独立字段。缺失计数或含未完成重试时为 `null`。切勿盲目将 `reasoningTokens` 累加到 `outputTokens`。
 
 退出码为 0 表示正常返回结果。对 `run` 及 `compare` 各臂应分别处理 `completed`、`step_limit` 与 `incomplete`，且只有任务级断言才能证明成功。输入非法或调用失败时 CLI 以非零退出并在标准输出返回 `{"schemaVersion":1,"producer":"dsh-agent-rsi/replay","error":{"message":"..."}}`。若 `compare` 在批量执行中途失败，该非零错误 JSON 还会附带 `partial: true`、`completedArms`、`failedArm`、`pendingArms`、`timing` 及可选 `comparison`（指定 `out` 时同步持久化 `.replay-progress.json`）。v1 协议内后续可能新增响应字段。
+
+### 均衡执行顺序与显式基线身份（v1 增量）
+
+`compare` 支持可选 `--order-policy fixed|balanced_block`（默认 `"fixed"`）与 `--order-seed <STR>`（JSON：`orderPolicy`、`orderSeed`）。在 `"balanced_block"` 下，各重复块按 SHA-256 种子做确定性循环轮转（`K=2, R=4` 均衡 `AB/BA`；`K=3, R=3` 让每个分组在每个位置恰好执行一次），同时保持 `arms[]` 的逻辑展示顺序。每臂附带 `role`（`"baseline" | "treatment"`）、`executionIndex`、`blockIndex` 与 `pairKey`；完整、进度及部分失败响应均包含 `scheduling`（`plannedOrder`、`actualOrder`、`positionCounts`、`blockBalanceComplete`、`coldStart`、`cacheVisibility`）。`buildComparison` 显式匹配 `baselineGroup`，基线缺失或失败时返回 `{ baseline, baselineMissing: true, deltas: [] }`，绝不将候选臂误作基线。

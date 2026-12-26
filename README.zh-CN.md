@@ -159,3 +159,5 @@ npm run test:all
 ```
 
 集成测试使用临时配置目录、真实 `dsh` 和 `git`、模拟模型流以及真实文件读写工具，覆盖变体注入、A/B 工作区差异对比、非忽略新建文件快照，以及独立 npm 安装（`dsh-replay`）与 `dsh plugin add` 两种安装链路。外部 Agent 可直接参考 [v1 JSON 协议](PROTOCOL.zh-CN.md)。
+
+`compare` 同时支持 `--order-policy fixed|balanced_block` 与 `--order-seed <STR>`，对重复块做确定性循环轮转（`AB/BA` 及 `K >= 3` 循环轮转）并保持 `arms[]` 逻辑展示顺序，输出 `role` / `pairKey` / `scheduling`；若基线臂缺失或失败则返回 `baselineMissing: true`。

@@ -2200,3 +2200,116 @@ test('diagnostic & detailed projections redact secrets, omit hidden reasoning, e
   }
 })
 
+test('Increment B (B1, B2, B4): balanced_block scheduling, explicit baselineMissing, and CLI options', async () => {
+  const { buildExecutionOrder, parseArgs, validateInput, invoke } = await import('./cli.mjs')
+  const { buildComparison } = await import('./compare.mjs')
+
+  // B4: default fixed order unchanged; CLI parses --order-policy and --order-seed; rejects invalid values
+  const parsedFixed = validateInput(parseArgs([
+    'compare', '--id', 's-1', '--turn', '1', '--name', 'cand', '--system', 'Keep short'
+  ]))
+  assert.equal(parsedFixed.options.orderPolicy, undefined)
+  assert.equal(parsedFixed.options.orderSeed, undefined)
+
+  const parsedBalanced = validateInput(parseArgs([
+    'compare', '--id', 's-1', '--turn', '1', '--repeats', '4',
+    '--order-policy', 'balanced_block', '--order-seed', 'seed-42',
+    '--name', 'cand', '--system', 'Keep short'
+  ]))
+  assert.equal(parsedBalanced.options.orderPolicy, 'balanced_block')
+  assert.equal(parsedBalanced.options.orderSeed, 'seed-42')
+  assert.throws(() => validateInput({
+    action: 'compare', id: 's-1', turn: 1, name: 'cand', system: 'x', orderPolicy: 'random'
+  }), /Invalid orderPolicy/)
+  assert.throws(() => validateInput({
+    action: 'compare', id: 's-1', turn: 1, name: 'cand', system: 'x', orderSeed: '   '
+  }), /Invalid value for orderSeed/)
+
+  // B1: K=2, R=4 AB/BA balanced counts & determinism
+  const arms2x4 = [
+    { name: 'baseline-1', group: 'baseline', repeat: 1 },
+    { name: 'baseline-2', group: 'baseline', repeat: 2 },
+    { name: 'baseline-3', group: 'baseline', repeat: 3 },
+    { name: 'baseline-4', group: 'baseline', repeat: 4 },
+    { name: 'cand-1', group: 'cand', repeat: 1 },
+    { name: 'cand-2', group: 'cand', repeat: 2 },
+    { name: 'cand-3', group: 'cand', repeat: 3 },
+    { name: 'cand-4', group: 'cand', repeat: 4 }
+  ]
+  const fixedOrder = buildExecutionOrder(arms2x4, { orderPolicy: 'fixed' })
+  assert.deepEqual(fixedOrder.map(i => arms2x4[i].name), [
+    'baseline-1', 'cand-1', 'baseline-2', 'cand-2', 'baseline-3', 'cand-3', 'baseline-4', 'cand-4'
+  ])
+  const balA = buildExecutionOrder(arms2x4, { orderPolicy: 'balanced_block', orderSeed: 'exp-1:t1' })
+  const balB = buildExecutionOrder(arms2x4, { orderPolicy: 'balanced_block', orderSeed: 'exp-1:t1' })
+  assert.deepEqual(balA, balB)
+  const firstSlots2 = [0, 2, 4, 6].map(pos => arms2x4[balA[pos]].group)
+  assert.equal(firstSlots2.filter(g => g === 'baseline').length, 2)
+  assert.equal(firstSlots2.filter(g => g === 'cand').length, 2)
+
+  // B1: K=3, R=3 cyclic rotation puts every group in every slot exactly once
+  const arms3x3 = ['baseline', 'a', 'b'].flatMap(g => [1, 2, 3].map(r => ({ name: `${g}-${r}`, group: g, repeat: r })))
+  const bal3 = buildExecutionOrder(arms3x3, { orderPolicy: 'balanced_block', orderSeed: 'exp-3:t1' })
+  for (const g of ['baseline', 'a', 'b']) {
+    for (const slot of [0, 1, 2]) {
+      const count = [0, 1, 2].filter(b => arms3x3[bal3[b * 3 + slot]].group === g).length
+      assert.equal(count, 1, `Expected group ${g} in slot ${slot} exactly once`)
+    }
+  }
+
+  // B1 + B2 via invoke('compare') with mocked executeBranch / attachDiffs
+  const mockResult = (name) => ({
+    id: name,
+    cwd: '/tmp/fake',
+    status: 'completed',
+    finalText: 'ok',
+    steps: 1,
+    modelCalls: 1,
+    toolCalls: 0,
+    toolErrors: 0,
+    durationMs: 10,
+    usage: { inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, reasoningTokens: 0 },
+    timing: { forkMs: 1, runMs: 10 }
+  })
+  const mockDiff = () => ({ changedFiles: [], addedFiles: [], deletedFiles: [], tree: 't1' })
+  const fullOut = invoke({
+    action: 'compare',
+    id: 's-1',
+    turn: 1,
+    repeats: 4,
+    orderPolicy: 'balanced_block',
+    orderSeed: 'det-seed',
+    variants: [{ name: 'baseline' }, { name: 'cand', system: 'Short' }]
+  }, {
+    executeBranch: ({ variant }) => mockResult(variant ? 'cand' : 'baseline'),
+    attachDiffs: arms => arms.map(a => ({ ...a, workspaceDiff: mockDiff() })),
+    buildCmp: (arms, opts) => buildComparison(arms, {
+      ...opts,
+      compareFs: () => ({ sameWorkspace: true, filesDifferent: [], patch: '', patchTruncated: false })
+    }),
+    validatePatch: null
+  })
+  assert.equal(fullOut.scheduling.orderPolicy, 'balanced_block')
+  assert.equal(fullOut.scheduling.blockBalanceComplete, true)
+  assert.equal(fullOut.scheduling.baselineGroup, 'baseline')
+  assert.equal(fullOut.arms[0].group, 'baseline') // logical display order preserved
+  assert.equal(fullOut.arms[0].role, 'baseline')
+  assert.equal(fullOut.arms[4].role, 'treatment')
+  assert.equal(fullOut.arms[0].pairKey, 's-1:1')
+  assert.equal(fullOut.arms[4].pairKey, 's-1:1')
+  assert.equal(fullOut.comparison.baselineMissing, undefined)
+
+  // B2: when baseline fails before completing, treatment is NEVER promoted to baseline
+  const missingRes = buildComparison([
+    { name: 'cand-1', group: 'cand', role: 'treatment', result: mockResult('cand-1'), workspaceDiff: mockDiff() },
+    { name: 'cand-2', group: 'cand', role: 'treatment', result: mockResult('cand-2'), workspaceDiff: mockDiff() }
+  ], {
+    baselineGroup: 'baseline',
+    compareFs: () => ({ sameWorkspace: true, filesDifferent: [], patch: '', patchTruncated: false })
+  })
+  assert.equal(missingRes.baseline, 'baseline')
+  assert.equal(missingRes.baselineMissing, true)
+  assert.deepEqual(missingRes.deltas, [])
+})
+
+

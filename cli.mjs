@@ -42,8 +42,10 @@ const actions = {
   replay: ['id', 'at', 'event', 'turn', 'count', 'store', 'text', 'project', ...diagnosticFilterFields],
   fork: ['id', 'at', 'event', 'turn', 'store', 'out', 'project'],
   run: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', 'project', ...variantFields],
-  compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', 'variants', 'name', 'repeats', 'project', ...variantFields]
+  compare: ['id', 'at', 'event', 'turn', 'store', 'out', 'maxSteps', 'maxTreeSteps', 'account', 'variants', 'name', 'repeats', 'project', 'orderPolicy', 'orderSeed', ...variantFields]
 }
+
+export const ORDER_POLICIES = Object.freeze(['fixed', 'balanced_block'])
 
 const boolFields = new Set(['account', 'text', 'tree', 'failedOnly'])
 const intFields = new Set(['count', 'turn', 'event', 'at', 'maxSteps', 'maxTreeSteps', 'repeats', 'step', 'stepFrom', 'stepTo', 'maxPayloadBytes'])
@@ -63,6 +65,7 @@ const help = `dsh-replay (dsh-rsi-replay) ${pkg.version}
   run --id ID [--project NAME] (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--max-tree-steps N] [--account]
       [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE]
   compare --id ID [--project NAME] (--turn N | --event N) [--store DIR] [--out NEW_DIR] [--max-steps N] [--max-tree-steps N] [--account] [--repeats N]
+      [--order-policy fixed|balanced_block] [--order-seed STR]
       (--variants FILE | [--name LABEL] [--inject TEXT | --prompt TEXT] [--system TEXT] [--provider P] [--model M] [--reasoning-effort E] [--patch FILE])
   --json    Read one request from stdin. See PROTOCOL.md.
   --version Print version.
@@ -176,6 +179,18 @@ function validateField(field, value) {
     if (value !== 'ask' && value !== 'never') throw new Error('Invalid value for approvalPolicy')
     return value
   }
+  if (field === 'orderPolicy') {
+    if (typeof value !== 'string' || !ORDER_POLICIES.includes(value)) {
+      throw new Error(`Invalid orderPolicy "${String(value)}": expected one of ${ORDER_POLICIES.join(', ')}`)
+    }
+    return value
+  }
+  if (field === 'orderSeed') {
+    if (typeof value !== 'string' || !value.trim() || /[\r\n\0]/.test(value)) {
+      throw new Error('Invalid value for orderSeed')
+    }
+    return value
+  }
   if (typeof value !== 'string' || !value.trim() || value.startsWith('-') || /[\r\n\0]/.test(value))
     throw new Error('Invalid value for ' + field)
   return value
@@ -233,11 +248,100 @@ function expandRepeatedArms(armsSpec, repeats = 1) {
   return expanded
 }
 
-function buildExecutionOrder(armsSpec) {
-  return armsSpec
-    .map((arm, idx) => ({ idx, repeat: arm.repeat ?? 1 }))
-    .sort((a, b) => a.repeat - b.repeat || a.idx - b.idx)
-    .map(entry => entry.idx)
+function deterministicPermute(items, seed) {
+  const out = [...items]
+  for (let i = out.length - 1; i > 0; i--) {
+    const h = createHash('sha256').update(`${seed}:${i}`).digest()
+    const j = h.readUInt32BE(0) % (i + 1)
+    ;[out[i], out[j]] = [out[j], out[i]]
+  }
+  return out
+}
+
+export function buildExecutionOrder(armsSpec, { orderPolicy = 'fixed', orderSeed = '' } = {}) {
+  const entries = armsSpec.map((arm, idx) => ({ idx, repeat: arm.repeat ?? 1 }))
+  if (orderPolicy !== 'balanced_block') {
+    return entries
+      .sort((a, b) => a.repeat - b.repeat || a.idx - b.idx)
+      .map(entry => entry.idx)
+  }
+  const byRepeat = new Map()
+  for (const e of entries) {
+    if (!byRepeat.has(e.repeat)) byRepeat.set(e.repeat, [])
+    byRepeat.get(e.repeat).push(e.idx)
+  }
+  const repeatKeys = [...byRepeat.keys()].sort((a, b) => a - b)
+  const basePermCache = new Map()
+  const order = []
+  for (let b = 0; b < repeatKeys.length; b++) {
+    const block = byRepeat.get(repeatKeys[b]).sort((a, c) => a - c)
+    const k = block.length
+    if (!basePermCache.has(k)) {
+      const slots = Array.from({ length: k }, (_, i) => i)
+      basePermCache.set(k, deterministicPermute(slots, `${orderSeed}:k=${k}`))
+    }
+    const basePerm = basePermCache.get(k)
+    const shift = k > 0 ? b % k : 0
+    for (let s = 0; s < k; s++) {
+      order.push(block[basePerm[(s + shift) % k]])
+    }
+  }
+  return order
+}
+
+function buildSchedulingMetadata({
+  orderPolicy,
+  orderSeed,
+  baselineGroup,
+  armsSpec,
+  plannedIndices,
+  actualIndices,
+  blockIndexByArmIdx,
+  coldStart = null,
+  cacheVisibility = 'unknown'
+}) {
+  const positionCounts = {}
+  const slotsByBlock = new Map()
+  for (const idx of actualIndices) {
+    const arm = armsSpec[idx]
+    const blockIdx = blockIndexByArmIdx.get(idx) ?? 0
+    if (!slotsByBlock.has(blockIdx)) slotsByBlock.set(blockIdx, [])
+    slotsByBlock.get(blockIdx).push(arm.group ?? arm.name)
+  }
+  const blockSizes = new Set()
+  for (const blockArms of slotsByBlock.values()) {
+    blockSizes.add(blockArms.length)
+    for (let pos = 0; pos < blockArms.length; pos++) {
+      const label = blockArms[pos]
+      if (!positionCounts[label]) positionCounts[label] = {}
+      positionCounts[label][pos] = (positionCounts[label][pos] ?? 0) + 1
+    }
+  }
+  let blockBalanceComplete = false
+  if (blockSizes.size === 1) {
+    const k = [...blockSizes][0]
+    const allLabels = Object.keys(positionCounts)
+    if (k >= 2 && slotsByBlock.size > 0 && slotsByBlock.size % k === 0 && allLabels.length === k) {
+      const expected = slotsByBlock.size / k
+      blockBalanceComplete = allLabels.every(label => {
+        for (let pos = 0; pos < k; pos++) {
+          if ((positionCounts[label][pos] ?? 0) !== expected) return false
+        }
+        return true
+      })
+    }
+  }
+  return {
+    orderPolicy,
+    ...(orderSeed && { orderSeed }),
+    baselineGroup,
+    plannedOrder: plannedIndices.map(i => armsSpec[i].name),
+    actualOrder: actualIndices.map(i => armsSpec[i].name),
+    positionCounts,
+    blockBalanceComplete,
+    coldStart,
+    cacheVisibility
+  }
 }
 
 export function validateInput(input) {
@@ -802,6 +906,10 @@ function formatArmOutput(a, project = null) {
   return {
     name: a.name,
     ...(a.group && { group: a.group, repeat: a.repeat }),
+    ...(a.role && { role: a.role }),
+    ...(Number.isSafeInteger(a.executionIndex) && { executionIndex: a.executionIndex }),
+    ...(Number.isSafeInteger(a.blockIndex) && { blockIndex: a.blockIndex }),
+    ...(a.pairKey && { pairKey: a.pairKey }),
     ...(project && !a.result?.project && { project }),
     variant: a.variant,
     ...a.result,
@@ -817,6 +925,8 @@ function runCompare(options, {
 } = {}) {
   const started = Date.now()
   const repeats = options.repeats ?? 1
+  const orderPolicy = options.orderPolicy ?? 'fixed'
+  const orderSeed = options.orderSeed ?? ''
   const { project, projectsDir, store } = resolveConsumingProjectContext(options)
   let armsSpec = options.variants
   if (options.variantsFile) {
@@ -827,6 +937,11 @@ function runCompare(options, {
     const baseArms = normalizeArmList(Array.isArray(raw) ? raw : raw?.variants, { minArms: repeats >= 2 ? 1 : 2 })
     armsSpec = expandRepeatedArms(baseArms, repeats)
   }
+
+  const baselineGroup = armsSpec[0]?.group ?? armsSpec[0]?.name ?? null
+  const repeatKeysSorted = [...new Set(armsSpec.map(a => a.repeat ?? 1))].sort((a, b) => a - b)
+  const blockIndexByRepeat = new Map(repeatKeysSorted.map((rep, i) => [rep, i]))
+  const blockIndexByArmIdx = new Map(armsSpec.map((arm, idx) => [idx, blockIndexByRepeat.get(arm.repeat ?? 1) ?? 0]))
 
   // Freeze and pre-validate all unique variant patch files once before spending any model credits.
   const frozen = prepareFrozenPatches(armsSpec.map(a => a.variant))
@@ -840,12 +955,16 @@ function runCompare(options, {
     if (outRoot) mkdirSync(outRoot)
     const progressFile = outRoot ? join(outRoot, '.replay-progress.json') : null
 
-    const order = buildExecutionOrder(armsSpec)
+    const order = buildExecutionOrder(armsSpec, { orderPolicy, orderSeed })
+    const actualIndices = []
     const executed = new Array(armsSpec.length)
 
     for (let stepIdx = 0; stepIdx < order.length; stepIdx++) {
       const idx = order[stepIdx]
       const arm = armsSpec[idx]
+      const role = (arm.group ?? arm.name) === baselineGroup ? 'baseline' : 'treatment'
+      const blockIndex = blockIndexByArmIdx.get(idx) ?? 0
+      const pairKey = `${options.id}:${arm.repeat ?? 1}`
       const armOut = arm.out ? resolve(arm.out) : (outRoot ? join(outRoot, arm.name) : null)
       const frozenPatch = arm.variant?.patch ? frozen.map.get(resolve(arm.variant.patch)) : null
       const armVariant = arm.variant
@@ -865,9 +984,14 @@ function runCompare(options, {
           frozenPatch,
           ...(project && { project })
         })
+        actualIndices.push(idx)
         executed[idx] = {
           name: arm.name,
           ...(arm.group && { group: arm.group, repeat: arm.repeat }),
+          role,
+          executionIndex: stepIdx,
+          blockIndex,
+          pairKey,
           variant: armVariant,
           result
         }
@@ -885,6 +1009,15 @@ function runCompare(options, {
             updatedAt: new Date().toISOString(),
             completedCount: done.length,
             totalArms: armsSpec.length,
+            scheduling: buildSchedulingMetadata({
+              orderPolicy,
+              orderSeed,
+              baselineGroup,
+              armsSpec,
+              plannedIndices: order,
+              actualIndices,
+              blockIndexByArmIdx
+            }),
             completedArms: done.map(a => formatArmOutput(a, project)),
             pendingArms: order.slice(stepIdx + 1).map(i => armsSpec[i].name)
           }, null, 2), 'utf8')
@@ -897,7 +1030,9 @@ function runCompare(options, {
         let partialComparison = null
         try {
           if (completedRaw.length) completedWithDiffs = attachDiffs(completedRaw)
-          if (completedWithDiffs.length >= 2 && executed[0]) partialComparison = buildCmp(completedWithDiffs)
+          if (completedWithDiffs.length >= 2) {
+            partialComparison = buildCmp(completedWithDiffs, { baselineGroup })
+          }
         } catch {
           // Preserve completed arm results even if diff calculation fails during error recovery.
         }
@@ -927,10 +1062,23 @@ function runCompare(options, {
           startedAt: new Date(started).toISOString(),
           finishedAt: new Date(finished).toISOString(),
           timing: { forkMs, runMs, diffMs, totalMs: finished - started },
+          scheduling: buildSchedulingMetadata({
+            orderPolicy,
+            orderSeed,
+            baselineGroup,
+            armsSpec,
+            plannedIndices: order,
+            actualIndices,
+            blockIndexByArmIdx
+          }),
           completedArms: completedWithDiffs.map(a => formatArmOutput(a, project)),
           failedArm: {
             name: arm.name,
             ...(arm.group && { group: arm.group, repeat: arm.repeat }),
+            role,
+            executionIndex: stepIdx,
+            blockIndex,
+            pairKey,
             variant: armVariant,
             error: wrappedErr.message
           },
@@ -948,7 +1096,7 @@ function runCompare(options, {
 
     const diffStart = Date.now()
     const arms = attachDiffs(executed)
-    const comparison = buildCmp(arms)
+    const comparison = buildCmp(arms, { baselineGroup })
     const finished = Date.now()
     const diffMs = finished - diffStart
     const forkMs = arms.reduce((sum, a) => sum + (a.result.timing?.forkMs ?? 0), 0)
@@ -973,6 +1121,15 @@ function runCompare(options, {
       startedAt: new Date(started).toISOString(),
       finishedAt: new Date(finished).toISOString(),
       timing: { forkMs, runMs, diffMs, totalMs: finished - started },
+      scheduling: buildSchedulingMetadata({
+        orderPolicy,
+        orderSeed,
+        baselineGroup,
+        armsSpec,
+        plannedIndices: order,
+        actualIndices,
+        blockIndexByArmIdx
+      }),
       arms: arms.map(a => formatArmOutput(a, project)),
       comparison
     }

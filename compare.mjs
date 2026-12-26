@@ -21,10 +21,25 @@ export function attachWorkspaceDiffs(arms, maxPatchBytes = 32768) {
   }))
 }
 
-export function buildComparison(arms, { compareFs = compareWorkspaces, maxPatchBytes = 32768 } = {}) {
+export function buildComparison(arms, { compareFs = compareWorkspaces, maxPatchBytes = 32768, baselineGroup = null } = {}) {
   if (!Array.isArray(arms) || arms.length < 2)
     throw new Error('Comparison requires at least 2 arms')
-  const [baseline, ...treatments] = arms
+  let baselineIdx = -1
+  if (baselineGroup) {
+    baselineIdx = arms.findIndex(a => a.role === 'baseline' || a.group === baselineGroup || a.name === baselineGroup)
+    if (baselineIdx === -1) {
+      return {
+        baseline: baselineGroup,
+        baselineMissing: true,
+        deltas: []
+      }
+    }
+  } else {
+    baselineIdx = arms.findIndex(a => a.role === 'baseline')
+    if (baselineIdx === -1) baselineIdx = 0
+  }
+  const baseline = arms[baselineIdx]
+  const treatments = arms.filter((_, i) => i !== baselineIdx)
   const baseFiles = new Set(allTouchedFiles(baseline.workspaceDiff))
 
   const deltas = treatments.map(arm => {
